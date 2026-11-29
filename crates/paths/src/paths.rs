@@ -232,15 +232,32 @@ pub fn hang_traces_dir() -> &'static PathBuf {
 }
 
 /// Returns the path to the logs directory.
+///
+/// When a custom data directory is set, this is `custom_dir/logs` on every platform.
+/// Otherwise, this is `~/Library/Logs/Gram` on macOS and `data_dir()/logs` everywhere else.
 pub fn logs_dir() -> &'static PathBuf {
     static LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
     LOGS_DIR.get_or_init(|| {
-        if cfg!(target_os = "macos") {
-            home_dir().join("Library/Logs/Gram")
-        } else {
-            data_dir().join("logs")
-        }
+        logs_dir_from(
+            CUSTOM_DATA_DIR.get().map(PathBuf::as_path),
+            data_dir(),
+            cfg!(target_os = "macos"),
+        )
     })
+}
+
+/// Resolves the logs directory for a given custom override, data directory, and platform.
+///
+/// The platform is a parameter (rather than a `cfg!` inside) so that every branch can be
+/// exercised on any host OS by tests.
+fn logs_dir_from(custom_data_dir: Option<&Path>, data_dir: &Path, is_macos: bool) -> PathBuf {
+    if let Some(custom_dir) = custom_data_dir {
+        custom_dir.join("logs")
+    } else if is_macos {
+        home_dir().join("Library/Logs/Gram")
+    } else {
+        data_dir.join("logs")
+    }
 }
 
 /// Returns the path to the Gram server directory on this SSH host.
@@ -562,6 +579,31 @@ mod portable_tests {
         assert!(hang_traces_dir().starts_with(dir.path()));
         assert!(database_dir().starts_with(dir.path()));
         assert!(user_extensions_dir().starts_with(dir.path()));
+    }
+
+    #[test]
+    fn logs_dir_honors_custom_data_dir_on_every_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("default-data");
+        let expected = dir.path().join("logs");
+
+        for is_macos in [true, false] {
+            assert_eq!(logs_dir_from(Some(dir.path()), &data_dir, is_macos), expected);
+        }
+    }
+
+    #[test]
+    fn logs_dir_keeps_defaults_without_custom_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+
+        // macOS keeps its per-user Logs location, which is outside the data directory.
+        let macos = logs_dir_from(None, &data_dir, true);
+        assert!(macos.ends_with("Library/Logs/Gram"));
+        assert!(!macos.starts_with(&data_dir));
+
+        // Other platforms stay under the resolved data directory.
+        assert_eq!(logs_dir_from(None, &data_dir, false), data_dir.join("logs"));
     }
 
     #[test]
