@@ -554,9 +554,11 @@ impl StateInner {
         self.ongoing_scroll.update(axis);
 
         if !precise && GlobalScrollSettings::duration(cx).is_some() {
+            let scroll_top_in_pixels = f64::from(self.scroll_top_in_pixels(scroll_top).0);
             let delta_y = f64::from(delta.y);
             if let Some(animation) = self.animation.as_mut() {
-                animation.restart(point(0., animation.current.y + delta_y));
+                let new_target = (animation.target.y + delta_y).min(scroll_top_in_pixels + animation.current.y);
+                animation.restart(point(0., new_target));
             } else {
                 self.animation = Some(SmoothAnimation::new(point(0., 0.), point(0., delta_y), Instant::now()));
             }
@@ -565,6 +567,13 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+    }
+
+    fn scroll_top_in_pixels(&self, scroll_top: &ListOffset) -> Pixels {
+        let (start, ..) = self
+            .items
+            .find::<ListItemSummary, _>((), &Count(scroll_top.item_ix), Bias::Right);
+        start.height + scroll_top.offset_in_item
     }
 
     /// Called either by scroll() or update_scroll_animation() to actually
@@ -577,12 +586,7 @@ impl StateInner {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let scroll_top_in_pixels = {
-            let (start, ..) = self
-                .items
-                .find::<ListItemSummary, _>((), &Count(scroll_top.item_ix), Bias::Right);
-            start.height + scroll_top.offset_in_item
-        };
+        let scroll_top_in_pixels = self.scroll_top_in_pixels(scroll_top);
 
         let content_height = self.items.summary().height;
 
@@ -1619,5 +1623,131 @@ mod test {
             state.scroll_px_offset_for_scrollbar()
         );
         assert!(state.0.borrow().animation.is_none());
+    }
+
+    #[gpui::test]
+    fn test_smooth_scroll_animation_restart_accumulates_from_target(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            cx.set_global(GlobalScrollSettings {
+                duration: Some(Duration::from_millis(160)),
+                scroll_sensitivity: 1.0,
+                fast_scroll_sensitivity: 4.0,
+            });
+        });
+
+        let state = ListState::new(20, crate::ListAlignment::Top, px(100.));
+        let view = cx.update(|_, cx| cx.new(|_| ScrollWheelTestView(state.clone())));
+
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Default::default());
+        let wheel = || ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        };
+
+        cx.simulate_event(wheel());
+        let first_target = state
+            .0
+            .borrow()
+            .animation
+            .as_ref()
+            .expect("expected smooth scroll animation")
+            .target
+            .y;
+        assert!(
+            first_target < 0.,
+            "expected a downward scroll target, got {first_target}"
+        );
+
+        cx.simulate_event(wheel());
+        let second_target = state
+            .0
+            .borrow()
+            .animation
+            .as_ref()
+            .expect("expected smooth scroll animation")
+            .target
+            .y;
+        assert!(
+            (second_target - first_target * 2.).abs() < 1e-6,
+            "expected the restarted animation target to accumulate from the previous target, got first={first_target}, second={second_target}"
+        );
+    }
+
+    #[gpui::test]
+    fn test_smooth_scroll_animation_restart_clamps_upward_scroll_at_top(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            cx.set_global(GlobalScrollSettings {
+                duration: Some(Duration::from_millis(160)),
+                scroll_sensitivity: 1.0,
+                fast_scroll_sensitivity: 4.0,
+            });
+        });
+
+        let state = ListState::new(20, crate::ListAlignment::Top, px(100.));
+        let view = cx.update(|_, cx| cx.new(|_| ScrollWheelTestView(state.clone())));
+
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(10.),
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(10.));
+
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Default::default());
+        let upward = ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        };
+
+        cx.simulate_event(upward.clone());
+        let first_target = state
+            .0
+            .borrow()
+            .animation
+            .as_ref()
+            .expect("expected smooth scroll animation")
+            .target
+            .y;
+        assert!(
+            first_target > 10.,
+            "expected the first upward target to exceed the scroll offset, got {first_target}"
+        );
+
+        cx.simulate_event(upward);
+        let second_target = state
+            .0
+            .borrow()
+            .animation
+            .as_ref()
+            .expect("expected smooth scroll animation")
+            .target
+            .y;
+        assert_eq!(
+            second_target, 10.,
+            "expected rapid upward scrolling at the top to clamp the target to the current scroll top instead of overshooting"
+        );
+
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert!(
+            state.scroll_px_offset_for_scrollbar().y <= px(0.),
+            "expected the list not to scroll above the top, got {:?}",
+            state.scroll_px_offset_for_scrollbar()
+        );
     }
 }
