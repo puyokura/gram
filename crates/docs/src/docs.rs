@@ -194,7 +194,7 @@ impl DocumentationView {
             });
 
         let block = contents.children.get(ix).unwrap();
-        let rendered_block = render_markdown_block(block, &mut render_cx);
+        let rendered_block = render_markdown_block(block, &mut render_cx, window, cx);
         let selected_block = self.selected_block;
         let scaled_rems = render_cx.scaled_rems(1.0);
 

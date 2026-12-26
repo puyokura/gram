@@ -614,7 +614,7 @@ impl Render for MarkdownPreviewView {
                                     ));
 
                             let block = contents.children.get(ix).unwrap();
-                            let rendered_block = render_markdown_block(block, &mut render_cx);
+                            let rendered_block = render_markdown_block(block, &mut render_cx, window, cx);
 
                             let should_apply_padding =
                                 Self::should_apply_padding_between(block, contents.children.get(ix + 1));
@@ -731,6 +731,7 @@ mod tests {
     struct TestMarkdownPreviewLayout {
         list_state: ListState,
         rendered_items: RenderedItems,
+        table: Option<Rc<ParsedMarkdown>>,
     }
 
     impl Render for TestMarkdownPreviewLayout {
@@ -738,15 +739,34 @@ mod tests {
             // Mirrors MarkdownPreviewView::render's container layout.
             self.rendered_items.begin_render();
             let rendered_items = self.rendered_items.clone();
+            let table = self.table.clone();
             v_flex()
                 .id("MarkdownPreview")
                 .size_full()
                 .p_4()
                 .child(div().flex_grow().map(|this| {
                     this.child(
-                        list(self.list_state.clone(), move |ix, _, _| {
+                        list(self.list_state.clone(), move |ix, window, cx| {
                             rendered_items.record(ix);
-                            div().h(px(ITEM_HEIGHT)).w_full().into_any()
+                            if ix == 0
+                                && let Some(table) = table.as_ref()
+                            {
+                                let mermaid_state = MermaidState::default();
+                                let mut render_cx = RenderContext::new(None, &mermaid_state, window, cx);
+                                div()
+                                    .id(ix)
+                                    .child(div().relative().child(
+                                        div().pl(render_cx.scaled_rems(1.0)).child(render_markdown_block(
+                                            &table.children[0],
+                                            &mut render_cx,
+                                            window,
+                                            cx,
+                                        )),
+                                    ))
+                                    .into_any()
+                            } else {
+                                div().h(px(ITEM_HEIGHT)).w_full().into_any()
+                            }
                         })
                         .size_full(),
                     )
@@ -764,10 +784,34 @@ mod tests {
         let (_view, cx) = cx.add_window_view(move |_, _| TestMarkdownPreviewLayout {
             list_state: state_for_view,
             rendered_items: rendered_items_for_view,
+            table: None,
         });
         cx.simulate_resize(size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)));
         cx.run_until_parked();
         test(cx, state, rendered_items);
+    }
+
+    fn wide_table_markdown() -> String {
+        let column_count = 100;
+        let row_count = 2;
+        let mut markdown = String::new();
+        for col in 0..column_count {
+            markdown.push_str(&format!(
+                "| WideTableColumnHeader{col:02}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "
+            ));
+        }
+        markdown.push_str("|\n");
+        for _ in 0..column_count {
+            markdown.push_str("| --- ");
+        }
+        markdown.push_str("|\n");
+        for row in 0..row_count {
+            for col in 0..column_count {
+                markdown.push_str(&format!("| Cell{row:02}Col{col:02}BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "));
+            }
+            markdown.push_str("|\n");
+        }
+        markdown
     }
 
     #[gpui::test]
@@ -931,5 +975,70 @@ mod tests {
                 "expected the first item to be scrolled out of the rendered range after dragging, got {rendered:?}"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_markdown_table_vertical_wheel_scrolls_preview_not_table(cx: &mut TestAppContext) {
+        init_test(cx);
+        let parsed = Rc::new(parse_markdown(&wide_table_markdown(), None, None).await);
+        assert!(
+            matches!(parsed.children.first(), Some(ParsedMarkdownElement::Table(_))),
+            "expected the test markdown to parse as a table"
+        );
+
+        let state = ListState::new(ITEM_COUNT, ListAlignment::Top, px(1000.));
+        let state_for_view = state.clone();
+        let (_view, cx) = cx.add_window_view(move |_, _| TestMarkdownPreviewLayout {
+            list_state: state_for_view,
+            rendered_items: RenderedItems::new(),
+            table: Some(parsed),
+        });
+        cx.simulate_resize(size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)));
+        cx.run_until_parked();
+
+        let first_cell_before = cx
+            .debug_bounds("markdown-table-first-cell")
+            .expect("expected the table's first cell to be rendered");
+        let table_position = point(
+            first_cell_before.origin.x + px(100.),
+            first_cell_before.origin.y + px(200.),
+        );
+        cx.simulate_mouse_move(table_position, None, Modifiers::default());
+        cx.run_until_parked();
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: table_position,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        let offset = state.logical_scroll_top();
+        assert!(
+            offset.item_ix > 0 || offset.offset_in_item > px(0.),
+            "expected vertical wheel over the table to scroll the outer preview list, got {offset:?}"
+        );
+        let first_cell_after_vertical = cx
+            .debug_bounds("markdown-table-first-cell")
+            .expect("expected the table's first cell to stay rendered");
+        assert_eq!(
+            first_cell_after_vertical.origin.x, first_cell_before.origin.x,
+            "expected vertical wheel over the table not to scroll the table horizontally"
+        );
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: table_position,
+            delta: ScrollDelta::Pixels(point(px(-50.), px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        let first_cell_after_horizontal = cx
+            .debug_bounds("markdown-table-first-cell")
+            .expect("expected the table's first cell to stay rendered");
+        assert!(
+            first_cell_after_horizontal.origin.x < first_cell_before.origin.x,
+            "expected horizontal wheel over the table to scroll it horizontally, before={first_cell_before:?}, after={first_cell_after_horizontal:?}"
+        );
     }
 }

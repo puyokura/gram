@@ -23,7 +23,9 @@ use std::{
     vec,
 };
 use theme::{ActiveTheme, SyntaxTheme, ThemeSettings};
-use ui::{CopyButton, LinkPreview, ToggleState, prelude::*, tooltip_container};
+use ui::{
+    CopyButton, LinkPreview, ScrollAxes, Scrollbars, ToggleState, WithScrollbar as _, prelude::*, tooltip_container,
+};
 use workspace::{OpenOptions, OpenVisible, Workspace};
 
 pub struct CheckboxClickedEvent {
@@ -302,23 +304,28 @@ pub fn render_parsed_markdown(
     cx: &mut App,
 ) -> Div {
     let cache = Default::default();
-    let mut cx = RenderContext::new(workspace, &cache, window, cx);
+    let mut render_cx = RenderContext::new(workspace, &cache, window, cx);
 
     v_flex().gap_3().children(
         parsed
             .children
             .iter()
-            .map(|block| render_markdown_block(block, &mut cx)),
+            .map(|block| render_markdown_block(block, &mut render_cx, window, cx)),
     )
 }
-pub fn render_markdown_block(block: &ParsedMarkdownElement, cx: &mut RenderContext) -> AnyElement {
+pub fn render_markdown_block(
+    block: &ParsedMarkdownElement,
+    cx: &mut RenderContext,
+    window: &mut Window,
+    app: &mut App,
+) -> AnyElement {
     use ParsedMarkdownElement::*;
     match block {
         Paragraph(text) => render_markdown_paragraph(text, cx),
         Heading(heading) => render_markdown_heading(heading, cx),
-        ListItem(list_item) => render_markdown_list_item(list_item, cx),
-        Table(table) => render_markdown_table(table, cx),
-        BlockQuote(block_quote) => render_markdown_block_quote(block_quote, cx),
+        ListItem(list_item) => render_markdown_list_item(list_item, cx, window, app),
+        Table(table) => render_markdown_table(table, cx, window, app),
+        BlockQuote(block_quote) => render_markdown_block_quote(block_quote, cx, window, app),
         CodeBlock(code_block) => render_markdown_code_block(code_block, cx),
         MermaidDiagram(mermaid) => render_mermaid_diagram(mermaid, cx),
         HorizontalRule(_) => render_markdown_rule(cx),
@@ -365,7 +372,12 @@ fn render_markdown_heading(parsed: &ParsedMarkdownHeading, cx: &mut RenderContex
         .into_any()
 }
 
-fn render_markdown_list_item(parsed: &ParsedMarkdownListItem, cx: &mut RenderContext) -> AnyElement {
+fn render_markdown_list_item(
+    parsed: &ParsedMarkdownListItem,
+    cx: &mut RenderContext,
+    window: &mut Window,
+    app: &mut App,
+) -> AnyElement {
     use ParsedMarkdownListItemType::*;
     let depth = parsed.depth.saturating_sub(1) as usize;
 
@@ -414,7 +426,11 @@ fn render_markdown_list_item(parsed: &ParsedMarkdownListItem, cx: &mut RenderCon
     };
     let bullet = div().mr(cx.scaled_rems(0.5)).child(bullet);
 
-    let contents: Vec<AnyElement> = parsed.content.iter().map(|c| render_markdown_block(c, cx)).collect();
+    let contents: Vec<AnyElement> = parsed
+        .content
+        .iter()
+        .map(|c| render_markdown_block(c, cx, window, app))
+        .collect();
 
     let item = h_flex()
         .when(!parsed.nested, |this| this.pl(cx.scaled_rems(depth as f32)))
@@ -588,7 +604,12 @@ fn calculate_table_columns_count(rows: &Vec<ParsedMarkdownTableRow>) -> usize {
     actual_column_count
 }
 
-fn render_markdown_table(parsed: &ParsedMarkdownTable, cx: &mut RenderContext) -> AnyElement {
+fn render_markdown_table(
+    parsed: &ParsedMarkdownTable,
+    cx: &mut RenderContext,
+    window: &mut Window,
+    app: &mut App,
+) -> AnyElement {
     let actual_header_column_count = calculate_table_columns_count(&parsed.header);
     let actual_body_column_count = calculate_table_columns_count(&parsed.body);
     let max_column_count = std::cmp::max(actual_header_column_count, actual_body_column_count);
@@ -631,6 +652,11 @@ fn render_markdown_table(parsed: &ParsedMarkdownTable, cx: &mut RenderContext) -
                 .when(cell.is_header, |this| this.bg(cx.title_bar_background_color))
                 .when(row_idx % 2 == 1, |this| this.bg(cx.panel_background_color));
 
+            #[cfg(test)]
+            let cell_element = cell_element.when(row_idx == 0 && col_idx == 0, |this| {
+                this.debug_selector(|| "markdown-table-first-cell".into())
+            });
+
             cells.push(cell_element);
 
             // Mark grid positions as occupied for row-spanning cells
@@ -665,28 +691,45 @@ fn render_markdown_table(parsed: &ParsedMarkdownTable, cx: &mut RenderContext) -
         })
         .child(
             div()
-                .id("markdown-table-scroll-container")
+                .id(("markdown-table-scroll-container", parsed.source_range.start))
                 .rounded_sm()
                 .overflow_hidden()
                 .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .border_1()
                 .border_color(cx.border_color)
                 .max_w_full()
                 .grid()
                 .grid_cols_max_content(max_column_count as u16)
-                .children(cells),
+                .children(cells)
+                .custom_scrollbars(
+                    Scrollbars::new(ScrollAxes::Horizontal)
+                        .id(("markdown-table-scrollbar", parsed.source_range.start))
+                        .notify_content(),
+                    window,
+                    app,
+                ),
         )
         .into_any()
 }
 
-fn render_markdown_block_quote(parsed: &ParsedMarkdownBlockQuote, cx: &mut RenderContext) -> AnyElement {
+fn render_markdown_block_quote(
+    parsed: &ParsedMarkdownBlockQuote,
+    cx: &mut RenderContext,
+    window: &mut Window,
+    app: &mut App,
+) -> AnyElement {
     cx.indent += 1;
 
     let children: Vec<AnyElement> = parsed
         .children
         .iter()
         .enumerate()
-        .map(|(ix, child)| cx.with_last_child(ix + 1 == parsed.children.len(), |cx| render_markdown_block(child, cx)))
+        .map(|(ix, child)| {
+            cx.with_last_child(ix + 1 == parsed.children.len(), |cx| {
+                render_markdown_block(child, cx, window, app)
+            })
+        })
         .collect();
 
     cx.indent -= 1;

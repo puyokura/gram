@@ -396,11 +396,12 @@ impl Render for MarkdownCell {
                             .font_ui(cx)
                             .text_size(TextSize::Default.rems(cx))
                             .children(parsed.children.iter().map(|child| {
-                                div().relative().child(
-                                    div()
-                                        .relative()
-                                        .child(render_markdown_block(child, &mut markdown_render_context)),
-                                )
+                                div().relative().child(div().relative().child(render_markdown_block(
+                                    child,
+                                    &mut markdown_render_context,
+                                    window,
+                                    cx,
+                                )))
                             })),
                     ),
             )

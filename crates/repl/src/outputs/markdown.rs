@@ -82,11 +82,12 @@ impl Render for MarkdownView {
             .gap_3()
             .py_4()
             .children(parsed.children.iter().map(|child| {
-                div().relative().child(
-                    div()
-                        .relative()
-                        .child(render_markdown_block(child, &mut markdown_render_context)),
-                )
+                div().relative().child(div().relative().child(render_markdown_block(
+                    child,
+                    &mut markdown_render_context,
+                    window,
+                    cx,
+                )))
             }))
             .into_any_element()
     }
