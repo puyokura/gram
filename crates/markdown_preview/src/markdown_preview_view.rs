@@ -671,3 +671,265 @@ impl Render for MarkdownPreviewView {
             .vertical_scrollbar_for(&self.list_state, window, cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        ListAlignment, Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point,
+        px, size,
+    };
+    use settings::SettingsStore;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    const PREVIEW_WIDTH: f32 = 800.;
+    const PREVIEW_HEIGHT: f32 = 400.;
+    const ITEM_HEIGHT: f32 = 100.;
+    const ITEM_COUNT: usize = 40;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme::init(theme::LoadThemes::JustBase, cx);
+        });
+    }
+
+    #[derive(Clone)]
+    struct RenderedItems {
+        indices: Rc<RefCell<Vec<usize>>>,
+        render_count: Rc<Cell<usize>>,
+    }
+
+    impl RenderedItems {
+        fn new() -> Self {
+            Self {
+                indices: Rc::new(RefCell::new(Vec::new())),
+                render_count: Rc::new(Cell::new(0)),
+            }
+        }
+
+        fn begin_render(&self) {
+            self.indices.borrow_mut().clear();
+            self.render_count.set(self.render_count.get() + 1);
+        }
+
+        fn record(&self, ix: usize) {
+            self.indices.borrow_mut().push(ix);
+        }
+
+        fn indices(&self) -> Vec<usize> {
+            self.indices.borrow().clone()
+        }
+
+        fn render_count(&self) -> usize {
+            self.render_count.get()
+        }
+    }
+
+    struct TestMarkdownPreviewLayout {
+        list_state: ListState,
+        rendered_items: RenderedItems,
+    }
+
+    impl Render for TestMarkdownPreviewLayout {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // Mirrors MarkdownPreviewView::render's container layout.
+            self.rendered_items.begin_render();
+            let rendered_items = self.rendered_items.clone();
+            v_flex()
+                .id("MarkdownPreview")
+                .size_full()
+                .p_4()
+                .child(div().flex_grow().map(|this| {
+                    this.child(
+                        list(self.list_state.clone(), move |ix, _, _| {
+                            rendered_items.record(ix);
+                            div().h(px(ITEM_HEIGHT)).w_full().into_any()
+                        })
+                        .size_full(),
+                    )
+                }))
+                .vertical_scrollbar_for(&self.list_state, window, cx)
+        }
+    }
+
+    fn run_layout_test(cx: &mut TestAppContext, test: impl FnOnce(&mut VisualTestContext, ListState, RenderedItems)) {
+        init_test(cx);
+        let state = ListState::new(ITEM_COUNT, ListAlignment::Top, px(1000.));
+        let rendered_items = RenderedItems::new();
+        let state_for_view = state.clone();
+        let rendered_items_for_view = rendered_items.clone();
+        let (_view, cx) = cx.add_window_view(move |_, _| TestMarkdownPreviewLayout {
+            list_state: state_for_view,
+            rendered_items: rendered_items_for_view,
+        });
+        cx.simulate_resize(size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)));
+        cx.run_until_parked();
+        test(cx, state, rendered_items);
+    }
+
+    #[gpui::test]
+    fn test_preview_layout_viewport_and_scroll_range(cx: &mut TestAppContext) {
+        run_layout_test(cx, |_cx, state, rendered_items| {
+            let viewport = state.viewport_bounds();
+            assert!(
+                viewport.size.height > px(0.),
+                "expected positive list viewport height, got {:?}",
+                viewport
+            );
+            assert!(
+                viewport.size.height <= px(PREVIEW_HEIGHT),
+                "expected list viewport height to be bounded by the {}px preview viewport, got {:?}",
+                PREVIEW_HEIGHT,
+                viewport
+            );
+            assert!(
+                state.max_offset_for_scrollbar().height > px(0.),
+                "expected scrollable content, got max offset {:?}",
+                state.max_offset_for_scrollbar()
+            );
+            let rendered = rendered_items.indices();
+            assert!(
+                rendered.contains(&0),
+                "expected the initial frame to render the first item, got {rendered:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_preview_scroll_wheel_lines_with_smooth_scroll_disabled(cx: &mut TestAppContext) {
+        run_layout_test(cx, |cx, state, rendered_items| {
+            assert!(state.max_offset_for_scrollbar().height > px(0.));
+            assert_eq!(state.logical_scroll_top().item_ix, 0);
+
+            let position = point(px(100.), px(100.));
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            cx.run_until_parked();
+            let render_count_before = rendered_items.render_count();
+
+            cx.simulate_event(ScrollWheelEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., -3.)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+
+            let offset = state.logical_scroll_top();
+            assert!(
+                offset.item_ix > 0 || offset.offset_in_item > px(0.),
+                "expected list to scroll down, got {offset:?}"
+            );
+            assert!(
+                state.scroll_px_offset_for_scrollbar().y < px(0.),
+                "expected scrollbar offset to move down, got {:?}",
+                state.scroll_px_offset_for_scrollbar()
+            );
+            assert!(
+                rendered_items.render_count() > render_count_before,
+                "expected the real window to automatically redraw after wheel scrolling"
+            );
+            let rendered = rendered_items.indices();
+            assert!(!rendered.is_empty(), "expected the redrawn view to render list items");
+        });
+    }
+
+    #[gpui::test]
+    fn test_preview_scroll_wheel_pixels(cx: &mut TestAppContext) {
+        run_layout_test(cx, |cx, state, rendered_items| {
+            assert!(state.max_offset_for_scrollbar().height > px(0.));
+            assert_eq!(state.logical_scroll_top().item_ix, 0);
+
+            let position = point(px(100.), px(100.));
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            cx.run_until_parked();
+            let render_count_before = rendered_items.render_count();
+
+            cx.simulate_event(ScrollWheelEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+
+            let offset = state.logical_scroll_top();
+            assert!(
+                offset.item_ix > 0 || offset.offset_in_item > px(0.),
+                "expected list to scroll down, got {offset:?}"
+            );
+            assert!(
+                state.scroll_px_offset_for_scrollbar().y < px(0.),
+                "expected scrollbar offset to move down, got {:?}",
+                state.scroll_px_offset_for_scrollbar()
+            );
+            assert!(
+                rendered_items.render_count() > render_count_before,
+                "expected the real window to automatically redraw after precise scroll"
+            );
+            assert!(
+                !rendered_items.indices().is_empty(),
+                "expected the redrawn view to render list items"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_preview_scrollbar_thumb_drag(cx: &mut TestAppContext) {
+        run_layout_test(cx, |cx, state, rendered_items| {
+            assert!(state.viewport_bounds().size.height <= px(PREVIEW_HEIGHT));
+            assert!(state.max_offset_for_scrollbar().height > px(0.));
+            assert_eq!(state.logical_scroll_top().item_ix, 0);
+            assert!(
+                rendered_items.indices().contains(&0),
+                "expected the first item to be rendered initially"
+            );
+
+            let thumb_x = px(PREVIEW_WIDTH - 8.);
+            let drag_start = point(thumb_x, px(30.));
+            let drag_end = point(thumb_x, px(300.));
+            let modifiers = Modifiers::default();
+
+            cx.simulate_mouse_move(drag_start, None, modifiers);
+            cx.run_until_parked();
+            cx.simulate_mouse_down(drag_start, MouseButton::Left, modifiers);
+            cx.run_until_parked();
+            let render_count_before_drag = rendered_items.render_count();
+            cx.simulate_mouse_move(drag_end, MouseButton::Left, modifiers);
+            cx.run_until_parked();
+            cx.simulate_mouse_up(drag_end, MouseButton::Left, modifiers);
+            cx.run_until_parked();
+
+            let offset = state.logical_scroll_top();
+            assert!(
+                offset.item_ix > 0 || offset.offset_in_item > px(0.),
+                "expected scrollbar drag to scroll the list down, got {offset:?}"
+            );
+            let dragged_offset = state.scroll_px_offset_for_scrollbar();
+            assert!(
+                dragged_offset.y < px(0.),
+                "expected scrollbar offset to move down after drag, got {dragged_offset:?}"
+            );
+
+            // No manual draw: the real window lifecycle must redraw on its own.
+            assert!(
+                rendered_items.render_count() > render_count_before_drag,
+                "expected the real window to automatically redraw the preview during scrollbar drag"
+            );
+            let rendered = rendered_items.indices();
+            let expected_item_ix = offset.item_ix;
+            assert!(
+                expected_item_ix > 0,
+                "expected the drag to move past the first item, got {offset:?}"
+            );
+            assert!(
+                rendered.contains(&expected_item_ix),
+                "expected rendered items {rendered:?} to include the scrolled-to item {expected_item_ix}"
+            );
+            assert!(
+                !rendered.contains(&0),
+                "expected the first item to be scrolled out of the rendered range after dragging, got {rendered:?}"
+            );
+        });
+    }
+}
