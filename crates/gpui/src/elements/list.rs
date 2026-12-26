@@ -553,7 +553,7 @@ impl StateInner {
 
         self.ongoing_scroll.update(axis);
 
-        if !precise {
+        if !precise && GlobalScrollSettings::duration(cx).is_some() {
             let delta_y = f64::from(delta.y);
             if let Some(animation) = self.animation.as_mut() {
                 animation.restart(point(0., animation.current.y + delta_y));
@@ -604,11 +604,12 @@ impl StateInner {
     }
 
     fn update_scroll_animation(&mut self, height: Pixels, window: &mut Window, cx: &mut App) {
-        let Some(animation) = self.animation.as_mut() else {
+        let Some(duration) = GlobalScrollSettings::duration(cx) else {
+            self.animation = None;
             return;
         };
 
-        let Some(duration) = GlobalScrollSettings::duration(cx) else {
+        let Some(animation) = self.animation.as_mut() else {
             return;
         };
 
@@ -1277,10 +1278,11 @@ mod test {
     use gpui::{ScrollDelta, ScrollWheelEvent};
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::time::Duration;
 
     use crate::{
         self as gpui, AppContext, Context, Element, IntoElement, ListState, Render, Styled, TestAppContext, Window,
-        div, list, point, px, size,
+        div, list, point, px, scroll::GlobalScrollSettings, size,
     };
 
     #[gpui::test]
@@ -1462,5 +1464,160 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 2);
         assert_eq!(offset.offset_in_item, px(20.));
+    }
+
+    struct ScrollWheelTestView(ListState);
+
+    impl Render for ScrollWheelTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            list(self.0.clone(), |_, _, _| div().h(px(50.)).w_full().into_any()).size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_wheel_lines_with_smooth_scroll_disabled(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(100.));
+        let view = cx.update(|_, cx| cx.new(|_| ScrollWheelTestView(state.clone())));
+
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        assert!(state.max_offset_for_scrollbar().height > px(0.));
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(0.));
+
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Default::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+
+        let offset = state.logical_scroll_top();
+        assert!(
+            offset.item_ix > 0 || offset.offset_in_item > px(0.),
+            "expected list to scroll down, got {offset:?}"
+        );
+        assert!(
+            state.scroll_px_offset_for_scrollbar().y < px(0.),
+            "expected scrollbar offset to move down, got {:?}",
+            state.scroll_px_offset_for_scrollbar()
+        );
+    }
+
+    #[gpui::test]
+    fn test_scroll_wheel_lines_with_smooth_scroll_enabled(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            cx.set_global(GlobalScrollSettings {
+                duration: Some(Duration::from_millis(160)),
+                scroll_sensitivity: 1.0,
+                fast_scroll_sensitivity: 4.0,
+            });
+        });
+
+        let state = ListState::new(20, crate::ListAlignment::Top, px(100.));
+        let view = cx.update(|_, cx| cx.new(|_| ScrollWheelTestView(state.clone())));
+
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        assert!(state.max_offset_for_scrollbar().height > px(0.));
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Default::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+
+        // Smooth scrolling defers the position update to the next frame.
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
+        assert!(state.0.borrow().animation.is_some());
+
+        // SmoothAnimation uses std::time::Instant::now(), so redrawing is what
+        // drives the animation forward rather than the test executor clock.
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        let offset = state.logical_scroll_top();
+        assert!(
+            offset.item_ix > 0 || offset.offset_in_item > px(0.),
+            "expected animated list to scroll down, got {offset:?}"
+        );
+        assert!(
+            state.scroll_px_offset_for_scrollbar().y < px(0.),
+            "expected scrollbar offset to move down, got {:?}",
+            state.scroll_px_offset_for_scrollbar()
+        );
+    }
+
+    #[gpui::test]
+    fn test_scroll_wheel_lines_clears_animation_when_smooth_scroll_disabled(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            cx.set_global(GlobalScrollSettings {
+                duration: Some(Duration::from_millis(160)),
+                scroll_sensitivity: 1.0,
+                fast_scroll_sensitivity: 4.0,
+            });
+        });
+
+        let state = ListState::new(20, crate::ListAlignment::Top, px(100.));
+        let view = cx.update(|_, cx| cx.new(|_| ScrollWheelTestView(state.clone())));
+
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Default::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        assert!(state.0.borrow().animation.is_some());
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+
+        // Disable smooth scrolling while an animation is pending.
+        cx.update(|_, cx| {
+            cx.set_global(GlobalScrollSettings {
+                duration: None,
+                scroll_sensitivity: 1.0,
+                fast_scroll_sensitivity: 4.0,
+            });
+        });
+
+        // The next frame must drop the stale animation without applying it.
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert!(state.0.borrow().animation.is_none());
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
+
+        // A subsequent non-precise wheel event now scrolls immediately.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        let offset = state.logical_scroll_top();
+        assert!(
+            offset.item_ix > 0 || offset.offset_in_item > px(0.),
+            "expected immediate scrolling after smooth scroll was disabled, got {offset:?}"
+        );
+        assert!(
+            state.scroll_px_offset_for_scrollbar().y < px(0.),
+            "expected scrollbar offset to move down, got {:?}",
+            state.scroll_px_offset_for_scrollbar()
+        );
+        assert!(state.0.borrow().animation.is_none());
     }
 }
