@@ -1017,6 +1017,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Restrict scrolling to the axis of the scroll event, preventing vertical
+    /// scroll events from scrolling a horizontally scrollable container (and vice versa).
+    fn restrict_scroll_to_axis(mut self) -> Self {
+        self.interactivity().base_style.restrict_scroll_to_axis = Some(true);
+        self
+    }
+
     /// Set the space to be reserved for rendering the scrollbar.
     ///
     /// This will only affect the layout of the element when overflow for this element is set to
@@ -1652,7 +1659,14 @@ impl Interactivity {
             }
 
             let rem_size = window.rem_size();
-            let padding = style.padding.to_pixels(bounds.size.into(), rem_size);
+            // Taffy lays the box out with the padding snapped to the device pixel
+            // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
+            // rem size, it exceeds `bounds` and leaves the box scrollable by the
+            // sub-pixel difference.
+            let padding = style
+                .padding
+                .to_pixels(bounds.size.into(), rem_size)
+                .map(|edge| window.pixel_snap(*edge));
             let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
@@ -3089,6 +3103,7 @@ impl ScrollHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AppContext as _, Context, Modifiers, ScrollDelta, ScrollHandle, TestAppContext};
 
     #[test]
     fn scroll_handle_aligns_wide_children_to_left_edge() {
@@ -3126,5 +3141,100 @@ mod tests {
         handle.scroll_to_active_item();
 
         assert_eq!(handle.offset().y, px(-25.));
+    }
+
+    struct FittingContainerView {
+        scroll_handle: ScrollHandle,
+    }
+
+    impl Render for FittingContainerView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("fitting-container")
+                .size(px(100.))
+                .py_1()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_handle)
+                .child(div().h(px(92.)).w_full())
+        }
+    }
+
+    #[gpui::test]
+    fn test_fractional_padding_does_not_make_a_fitting_container_scrollable(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            window.set_rem_size(px(16.5));
+        });
+
+        let scroll_handle = ScrollHandle::new();
+        let view = cx.update(|_, cx| {
+            cx.new(|_| FittingContainerView {
+                scroll_handle: scroll_handle.clone(),
+            })
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            view.into_any_element()
+        });
+
+        assert_eq!(
+            scroll_handle.max_offset().height,
+            px(0.),
+            "expected a container whose child exactly fits the snapped padding to not be scrollable"
+        );
+    }
+
+    struct AxisRestrictedScrollView {
+        scroll_handle: ScrollHandle,
+    }
+
+    impl Render for AxisRestrictedScrollView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("axis-restricted-scroll")
+                .size(px(100.))
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.scroll_handle)
+                .child(div().h(px(20.)).w(px(500.)))
+        }
+    }
+
+    #[gpui::test]
+    fn test_restrict_scroll_to_axis_ignores_cross_axis_wheel(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let scroll_handle = ScrollHandle::new();
+        let view = cx.update(|_, cx| {
+            cx.new(|_| AxisRestrictedScrollView {
+                scroll_handle: scroll_handle.clone(),
+            })
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            view.into_any_element()
+        });
+
+        let position = point(px(50.), px(10.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        assert_eq!(
+            scroll_handle.offset().x,
+            px(0.),
+            "expected a vertical wheel event not to scroll an x-only container horizontally"
+        );
+
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(-50.), px(0.))),
+            ..Default::default()
+        });
+        assert!(
+            scroll_handle.offset().x < px(0.),
+            "expected a horizontal wheel event to scroll the x-only container horizontally, got {:?}",
+            scroll_handle.offset()
+        );
     }
 }
