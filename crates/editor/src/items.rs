@@ -915,17 +915,17 @@ impl Item for Editor {
             });
 
         if is_markdown {
-            actions.push((
-                "Open Markdown Preview".into(),
-                Box::new(OpenMarkdownPreview) as Box<dyn gpui::Action>,
-            ));
+            let label = i18n::LocaleRegistry::try_global(cx)
+                .map(|registry| registry.translate("editor.open_markdown_preview").into_owned())
+                .unwrap_or_else(|| "Markdownプレビューを開く".to_string());
+            actions.push((label.into(), Box::new(OpenMarkdownPreview) as Box<dyn gpui::Action>));
         }
 
         if is_svg {
-            actions.push((
-                "Open SVG Preview".into(),
-                Box::new(OpenSvgPreview) as Box<dyn gpui::Action>,
-            ));
+            let label = i18n::LocaleRegistry::try_global(cx)
+                .map(|registry| registry.translate("editor.open_svg_preview").into_owned())
+                .unwrap_or_else(|| "SVGプレビューを開く".to_string());
+            actions.push((label.into(), Box::new(OpenSvgPreview) as Box<dyn gpui::Action>));
         }
 
         actions

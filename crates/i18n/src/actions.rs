@@ -229,6 +229,47 @@ const BUILTIN_ACTIONS: &[BuiltinActionEntry] = &[
         en_label: "Toggle Line Numbers",
         en_description: "Show or hide editor line numbers",
     },
+    // Preview
+    BuiltinActionEntry {
+        action_id: "markdown::OpenPreview",
+        ja_label: "Markdownプレビューを開く",
+        ja_description: "Markdownファイルのプレビューを開く",
+        ja_keywords: &["Markdown", "プレビュー", "preview"],
+        en_label: "Open Markdown Preview",
+        en_description: "Open a preview of the Markdown file",
+    },
+    BuiltinActionEntry {
+        action_id: "markdown::OpenPreviewToTheSide",
+        ja_label: "横にMarkdownプレビューを開く",
+        ja_description: "Markdownファイルのプレビューを右のペインに開く",
+        ja_keywords: &["Markdown", "プレビュー", "分割", "preview"],
+        en_label: "Open Markdown Preview to the Side",
+        en_description: "Open a Markdown preview in a pane to the side",
+    },
+    BuiltinActionEntry {
+        action_id: "markdown::OpenFollowingPreview",
+        ja_label: "追従Markdownプレビューを開く",
+        ja_description: "アクティブなMarkdownファイルに追従するプレビューを開く",
+        ja_keywords: &["Markdown", "プレビュー", "追従", "following"],
+        en_label: "Open Following Markdown Preview",
+        en_description: "Open a preview that follows the active Markdown editor",
+    },
+    BuiltinActionEntry {
+        action_id: "svg::OpenPreview",
+        ja_label: "SVGプレビューを開く",
+        ja_description: "SVGファイルのプレビューを開く",
+        ja_keywords: &["SVG", "プレビュー", "preview"],
+        en_label: "Open SVG Preview",
+        en_description: "Open a preview of the SVG file",
+    },
+    BuiltinActionEntry {
+        action_id: "svg::OpenPreviewToTheSide",
+        ja_label: "横にSVGプレビューを開く",
+        ja_description: "SVGファイルのプレビューを右のペインに開く",
+        ja_keywords: &["SVG", "プレビュー", "分割", "preview"],
+        en_label: "Open SVG Preview to the Side",
+        en_description: "Open an SVG preview in a pane to the side",
+    },
     // Search / Navigation
     BuiltinActionEntry {
         action_id: "buffer_search::Deploy",

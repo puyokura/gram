@@ -208,12 +208,7 @@ impl LocaleRegistry {
     /// Registers a file-backed language pack from an extension.
     ///
     /// If `locale` does not match the active locale, the file is NOT parsed into RAM.
-    pub fn register_locale_pack_file(
-        &self,
-        extension_id: Arc<str>,
-        locale: LocaleId,
-        path: PathBuf,
-    ) -> Result<()> {
+    pub fn register_locale_pack_file(&self, extension_id: Arc<str>, locale: LocaleId, path: PathBuf) -> Result<()> {
         let mut state = self.state.write();
         state
             .packs
@@ -237,10 +232,8 @@ impl LocaleRegistry {
         locale: LocaleId,
         entries: HashMap<String, String>,
     ) {
-        let mapped: HashMap<Arc<str>, Arc<str>> = entries
-            .into_iter()
-            .map(|(k, v)| (Arc::from(k), Arc::from(v)))
-            .collect();
+        let mapped: HashMap<Arc<str>, Arc<str>> =
+            entries.into_iter().map(|(k, v)| (Arc::from(k), Arc::from(v))).collect();
         let mut state = self.state.write();
         state
             .packs
@@ -372,14 +365,13 @@ impl LocaleRegistry {
 /// Supports both flat key-value JSON (`{ "key": "value" }`) and VS Code language pack
 /// format (`{ "contents": { "section": { "key": "value" } } }`).
 pub fn load_locale_json_file(path: &Path) -> Result<HashMap<String, String>> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read locale file {}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("failed to read locale file {}", path.display()))?;
     parse_locale_json(&raw)
 }
 
 pub fn parse_locale_json(raw: &str) -> Result<HashMap<String, String>> {
-    let value: serde_json::Value =
-        serde_json_lenient::from_str(raw).context("failed to parse locale JSON")?;
+    let value: serde_json::Value = serde_json_lenient::from_str(raw).context("failed to parse locale JSON")?;
     let mut out = HashMap::new();
     match value {
         serde_json::Value::Object(map) => {
@@ -435,6 +427,11 @@ fn builtin_strings(primary_lang: &str) -> HashMap<Arc<str>, Arc<str>> {
             ("command_palette.run_action", "実行"),
             ("extensions.install_local_vsix", "ローカル .vsix から導入…"),
             ("extensions.capabilities_prompt", "このプラグインが要求する権限"),
+            ("editor.open_markdown_preview", "Markdownプレビューを開く"),
+            ("editor.open_svg_preview", "SVGプレビューを開く"),
+            ("preview.markdown_tooltip", "Markdownのプレビュー"),
+            ("preview.svg_tooltip", "SVGのプレビュー"),
+            ("preview.open_to_side_hint", "{keystroke}で分割して開く"),
         ],
         "en" => &[
             ("command_palette.placeholder", "Execute a command…"),
@@ -444,13 +441,15 @@ fn builtin_strings(primary_lang: &str) -> HashMap<Arc<str>, Arc<str>> {
             ("command_palette.run_action", "Run"),
             ("extensions.install_local_vsix", "Install from Local .vsix…"),
             ("extensions.capabilities_prompt", "Permissions requested by this plugin"),
+            ("editor.open_markdown_preview", "Open Markdown Preview"),
+            ("editor.open_svg_preview", "Open SVG Preview"),
+            ("preview.markdown_tooltip", "Open Markdown Preview"),
+            ("preview.svg_tooltip", "Open SVG Preview"),
+            ("preview.open_to_side_hint", "Open to the side with {keystroke}"),
         ],
         _ => &[],
     };
-    entries
-        .iter()
-        .map(|(k, v)| (Arc::from(*k), Arc::from(*v)))
-        .collect()
+    entries.iter().map(|(k, v)| (Arc::from(*k), Arc::from(*v))).collect()
 }
 
 #[cfg(test)]
@@ -476,18 +475,12 @@ mod tests {
         registry.set_locale("en").unwrap();
         assert_eq!(registry.active_locale(), LocaleId::en());
         assert_eq!(registry.loaded_locale_count(), 1);
-        assert_eq!(
-            registry.translate("command_palette.no_matches"),
-            "No matching commands"
-        );
+        assert_eq!(registry.translate("command_palette.no_matches"), "No matching commands");
 
         // Switching to a locale without built-in strings falls back to `en`.
         registry.set_locale("fr").unwrap();
         assert_eq!(registry.loaded_locale_count(), 2);
-        assert_eq!(
-            registry.translate("command_palette.no_matches"),
-            "No matching commands"
-        );
+        assert_eq!(registry.translate("command_palette.no_matches"), "No matching commands");
     }
 
     #[test]
@@ -525,10 +518,7 @@ mod tests {
         // Unregistering clears overrides and restores `en` fallback.
         registry.unregister_locale_pack("pack-fr");
         assert_eq!(registry.active_override_count(), 0);
-        assert_eq!(
-            registry.translate("command_palette.no_matches"),
-            "No matching commands"
-        );
+        assert_eq!(registry.translate("command_palette.no_matches"), "No matching commands");
     }
 
     #[test]
@@ -556,9 +546,140 @@ mod tests {
         registry.register_locale_pack_entries(Arc::from("custom-ja"), LocaleId::ja(), parsed);
         let overridden = registry.action_localization("workspace::Save").unwrap();
         assert_eq!(overridden.label.as_ref(), "カスタム保存");
-        assert_eq!(
-            overridden.description.as_deref(),
-            Some("プラグインで上書きされた説明")
+        assert_eq!(overridden.description.as_deref(), Some("プラグインで上書きされた説明"));
+    }
+
+    #[test]
+    fn preview_ui_strings_are_localized_and_overridable() {
+        let keys = [
+            (
+                "editor.open_markdown_preview",
+                "Markdownプレビューを開く",
+                "Open Markdown Preview",
+            ),
+            ("editor.open_svg_preview", "SVGプレビューを開く", "Open SVG Preview"),
+            (
+                "preview.markdown_tooltip",
+                "Markdownのプレビュー",
+                "Open Markdown Preview",
+            ),
+            ("preview.svg_tooltip", "SVGのプレビュー", "Open SVG Preview"),
+            (
+                "preview.open_to_side_hint",
+                "{keystroke}で分割して開く",
+                "Open to the side with {keystroke}",
+            ),
+        ];
+
+        let ja = LocaleRegistry::new(LocaleId::ja());
+        for (key, ja_expected, _) in keys {
+            assert_eq!(ja.translate(key), ja_expected);
+        }
+
+        let en = LocaleRegistry::new(LocaleId::en());
+        for (key, _, en_expected) in keys {
+            assert_eq!(en.translate(key), en_expected);
+        }
+
+        let unknown = LocaleRegistry::new(LocaleId::new("xx"));
+        for (key, _, en_expected) in keys {
+            assert_eq!(unknown.translate(key), en_expected);
+        }
+
+        let overridden = LocaleRegistry::new(LocaleId::ja());
+        overridden.register_locale_pack_entries(
+            Arc::from("custom-ja"),
+            LocaleId::ja(),
+            HashMap::from([
+                (
+                    "editor.open_markdown_preview".to_string(),
+                    "カスタムMarkdownプレビュー".to_string(),
+                ),
+                (
+                    "editor.open_svg_preview".to_string(),
+                    "カスタムSVGプレビュー".to_string(),
+                ),
+                (
+                    "preview.markdown_tooltip".to_string(),
+                    "カスタムMarkdownツールチップ".to_string(),
+                ),
+                ("preview.svg_tooltip".to_string(), "カスタムSVGツールチップ".to_string()),
+                (
+                    "preview.open_to_side_hint".to_string(),
+                    "カスタム分割ヒント {keystroke}".to_string(),
+                ),
+            ]),
         );
+        assert_eq!(
+            overridden.translate("editor.open_markdown_preview"),
+            "カスタムMarkdownプレビュー"
+        );
+        assert_eq!(overridden.translate("editor.open_svg_preview"), "カスタムSVGプレビュー");
+        assert_eq!(
+            overridden.translate("preview.markdown_tooltip"),
+            "カスタムMarkdownツールチップ"
+        );
+        assert_eq!(overridden.translate("preview.svg_tooltip"), "カスタムSVGツールチップ");
+        assert_eq!(
+            overridden.translate("preview.open_to_side_hint"),
+            "カスタム分割ヒント {keystroke}"
+        );
+    }
+
+    #[test]
+    fn preview_actions_are_localized_and_overridable() {
+        let actions = [
+            (
+                "markdown::OpenPreview",
+                "Markdownプレビューを開く",
+                "Open Markdown Preview",
+            ),
+            (
+                "markdown::OpenPreviewToTheSide",
+                "横にMarkdownプレビューを開く",
+                "Open Markdown Preview to the Side",
+            ),
+            (
+                "markdown::OpenFollowingPreview",
+                "追従Markdownプレビューを開く",
+                "Open Following Markdown Preview",
+            ),
+            ("svg::OpenPreview", "SVGプレビューを開く", "Open SVG Preview"),
+            (
+                "svg::OpenPreviewToTheSide",
+                "横にSVGプレビューを開く",
+                "Open SVG Preview to the Side",
+            ),
+        ];
+
+        let ja = LocaleRegistry::new(LocaleId::ja());
+        for (action_id, ja_expected, _) in actions {
+            let localized = ja.action_localization(action_id).unwrap();
+            assert_eq!(localized.label.as_ref(), ja_expected);
+        }
+
+        let en = LocaleRegistry::new(LocaleId::en());
+        for (action_id, _, en_expected) in actions {
+            let localized = en.action_localization(action_id).unwrap();
+            assert_eq!(localized.label.as_ref(), en_expected);
+        }
+
+        let unknown = LocaleRegistry::new(LocaleId::new("xx"));
+        for (action_id, _, en_expected) in actions {
+            let localized = unknown.action_localization(action_id).unwrap();
+            assert_eq!(localized.label.as_ref(), en_expected);
+        }
+
+        let overridden = LocaleRegistry::new(LocaleId::ja());
+        overridden.register_locale_pack_entries(
+            Arc::from("custom-ja"),
+            LocaleId::ja(),
+            HashMap::from([(
+                "action.markdown::OpenPreview.label".to_string(),
+                "カスタムMarkdownプレビューを開く".to_string(),
+            )]),
+        );
+        let localized = overridden.action_localization("markdown::OpenPreview").unwrap();
+        assert_eq!(localized.label.as_ref(), "カスタムMarkdownプレビューを開く");
     }
 }

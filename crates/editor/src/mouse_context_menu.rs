@@ -221,6 +221,13 @@ pub fn deploy_context_menu(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
 
+        let markdown_preview_label = i18n::LocaleRegistry::try_global(cx)
+            .map(|registry| registry.translate("editor.open_markdown_preview").into_owned())
+            .unwrap_or_else(|| "Markdownプレビューを開く".to_string());
+        let svg_preview_label = i18n::LocaleRegistry::try_global(cx)
+            .map(|registry| registry.translate("editor.open_svg_preview").into_owned())
+            .unwrap_or_else(|| "SVGプレビューを開く".to_string());
+
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
@@ -267,10 +274,10 @@ pub fn deploy_context_menu(
                     Box::new(RevealInFileManager),
                 )
                 .when(is_markdown, |builder| {
-                    builder.action("Markdownプレビューを開く", Box::new(OpenMarkdownPreview))
+                    builder.action(markdown_preview_label, Box::new(OpenMarkdownPreview))
                 })
                 .when(is_svg, |builder| {
-                    builder.action("SVGプレビューを開く", Box::new(OpenSvgPreview))
+                    builder.action(svg_preview_label, Box::new(OpenSvgPreview))
                 })
                 .action_disabled_when(!has_reveal_target, "ターミナルで開く", Box::new(OpenInTerminal))
                 .action_disabled_when(!has_git_repo, "パーマリンクをコピー", Box::new(CopyPermalinkToLine))

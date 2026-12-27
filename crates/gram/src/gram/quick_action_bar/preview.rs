@@ -37,22 +37,25 @@ impl QuickActionBar {
 
         let preview_type = preview_type?;
 
-        let (button_id, tooltip_text, open_action, open_to_side_action, open_action_for_tooltip) = match preview_type {
-            PreviewType::Markdown => (
-                "toggle-markdown-preview",
-                "Markdownのプレビュー",
-                Box::new(MarkdownOpenPreview) as Box<dyn gpui::Action>,
-                Box::new(MarkdownOpenPreviewToTheSide) as Box<dyn gpui::Action>,
-                &markdown_preview::OpenPreview as &dyn gpui::Action,
-            ),
-            PreviewType::Svg => (
-                "toggle-svg-preview",
-                "SVGのプレビュー",
-                Box::new(SvgOpenPreview) as Box<dyn gpui::Action>,
-                Box::new(SvgOpenPreviewToTheSide) as Box<dyn gpui::Action>,
-                &svg_preview::OpenPreview as &dyn gpui::Action,
-            ),
-        };
+        let (button_id, tooltip_key, tooltip_default, open_action, open_to_side_action, open_action_for_tooltip) =
+            match preview_type {
+                PreviewType::Markdown => (
+                    "toggle-markdown-preview",
+                    "preview.markdown_tooltip",
+                    "Markdownのプレビュー",
+                    Box::new(MarkdownOpenPreview) as Box<dyn gpui::Action>,
+                    Box::new(MarkdownOpenPreviewToTheSide) as Box<dyn gpui::Action>,
+                    &markdown_preview::OpenPreview as &dyn gpui::Action,
+                ),
+                PreviewType::Svg => (
+                    "toggle-svg-preview",
+                    "preview.svg_tooltip",
+                    "SVGのプレビュー",
+                    Box::new(SvgOpenPreview) as Box<dyn gpui::Action>,
+                    Box::new(SvgOpenPreviewToTheSide) as Box<dyn gpui::Action>,
+                    &svg_preview::OpenPreview as &dyn gpui::Action,
+                ),
+            };
 
         let alt_click = gpui::Keystroke {
             key: "click".into(),
@@ -64,13 +67,20 @@ impl QuickActionBar {
             .icon_size(IconSize::Small)
             .style(ButtonStyle::Subtle)
             .tooltip(move |_window, cx| {
+                let registry = i18n::LocaleRegistry::try_global(cx);
+                let tooltip_text = registry
+                    .as_ref()
+                    .map(|registry| registry.translate(tooltip_key).into_owned())
+                    .unwrap_or_else(|| tooltip_default.to_string());
+                let open_to_side_hint = registry
+                    .as_ref()
+                    .map(|registry| registry.translate("preview.open_to_side_hint").into_owned())
+                    .unwrap_or_else(|| "{keystroke}で分割して開く".to_string());
+                let keystroke = text_for_keystroke(&alt_click.modifiers, &alt_click.key, cx);
                 Tooltip::with_meta(
                     tooltip_text,
                     Some(open_action_for_tooltip),
-                    format!(
-                        "{}で分割して開く",
-                        text_for_keystroke(&alt_click.modifiers, &alt_click.key, cx)
-                    ),
+                    open_to_side_hint.replace("{keystroke}", &keystroke),
                     cx,
                 )
             })
