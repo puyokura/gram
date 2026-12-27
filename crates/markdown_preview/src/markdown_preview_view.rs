@@ -714,6 +714,16 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
     index
 }
 
+fn surrounding_line_range(text: &str, byte_index: usize) -> Range<usize> {
+    let index = floor_char_boundary(text, byte_index);
+    let start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
+    let mut end = text[index..].find('\n').map_or(text.len(), |newline| index + newline);
+    if end > start && text.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    start..end
+}
+
 fn previous_char_boundary(text: &str, index: usize) -> usize {
     if index == 0 {
         return 0;
@@ -1103,16 +1113,17 @@ impl Element for PreviewSelectionLayer {
                             true,
                         )
                     } else {
+                        let range = surrounding_line_range(text, index);
                         (
                             SelectionPoint {
                                 block_ix: segment.block_ix,
                                 segment_ix: segment.segment_ix,
-                                byte_offset: 0,
+                                byte_offset: range.start,
                             },
                             SelectionPoint {
                                 block_ix: segment.block_ix,
                                 segment_ix: segment.segment_ix,
-                                byte_offset: text.len(),
+                                byte_offset: range.end,
                             },
                             true,
                         )
@@ -1999,6 +2010,28 @@ mod tests {
         })
     }
 
+    fn segment_position_to_right_of_line(
+        preview: &Entity<MarkdownPreviewView>,
+        visual: &VisualTestContext,
+        block_ix: usize,
+        segment_ix: usize,
+        byte_offset: usize,
+    ) -> gpui::Point<Pixels> {
+        preview.read_with(visual, |view, _| {
+            let segments = view.rendered_texts.borrow();
+            let segment = segments
+                .iter()
+                .find(|segment| segment.block_ix == block_ix && segment.segment_ix == segment_ix)
+                .expect("expected rendered segment to be visible");
+            let position = segment
+                .layout
+                .position_for_index(byte_offset)
+                .unwrap_or_else(|| panic!("expected position for offset {byte_offset}"));
+            let bounds = segment.layout.bounds();
+            point(bounds.right() - px(1.), position.y + segment.layout.line_height() / 2.)
+        })
+    }
+
     fn drag_select(visual: &mut VisualTestContext, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) {
         visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
@@ -2151,6 +2184,136 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_triple_click_in_multiline_code_block_copies_only_clicked_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let line_1 = "longer first line of the code block";
+        let line_2 = "short";
+        let line_3 = "日本語のコード行";
+        let markdown = format!("```\n{line_1}\n{line_2}\n{line_3}\n```");
+        let (preview, mut visual) = render_selection_preview(cx, &markdown).await;
+        let code = segment_text(&preview, &visual, 0, 0);
+        assert_eq!(code, format!("{line_1}\n{line_2}\n{line_3}"));
+
+        let line_1_start = code.find(line_1).unwrap();
+        let line_2_start = code.find(line_2).unwrap();
+        let line_3_start = code.find(line_3).unwrap();
+
+        let position = segment_position(&preview, &visual, 0, 0, line_1_start + 3);
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(line_1),
+            "expected triple click on code line 1 to copy only that line"
+        );
+
+        let position = segment_position_to_right_of_line(&preview, &visual, 0, 0, line_2_start);
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(line_2),
+            "expected triple click to the right of the short code line to copy only that line"
+        );
+
+        let position = segment_position(&preview, &visual, 0, 0, line_3_start + 3);
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(line_3),
+            "expected triple click on the Japanese code line to copy only that line"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_triple_click_on_paragraph_hard_break_copies_only_clicked_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let markdown = "first\\\nsecond";
+        let (preview, mut visual) = render_selection_preview(cx, markdown).await;
+        let paragraph = segment_text(&preview, &visual, 0, 0);
+        assert_eq!(paragraph, "first\nsecond");
+
+        let position = segment_position(&preview, &visual, 0, 0, 7);
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("second"),
+            "expected triple click on the second hard-break line to copy only that line"
+        );
+
+        let position = segment_position(&preview, &visual, 0, 0, 2);
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("first"),
+            "expected triple click on the first hard-break line to copy only that line"
+        );
+    }
+
+    #[gpui::test]
     async fn test_drag_selection_across_wrapped_lines_copies_exact_text(cx: &mut TestAppContext) {
         init_test(cx);
         let paragraph = "wrapping words ".repeat(80);
@@ -2287,5 +2450,61 @@ mod tests {
             clipboard, expected,
             "expected SelectAll + Copy to include every block including off-screen ones"
         );
+    }
+
+    #[test]
+    fn test_surrounding_line_range_single_line() {
+        assert_eq!(surrounding_line_range("hello", 0), 0..5);
+        assert_eq!(surrounding_line_range("hello", 2), 0..5);
+        assert_eq!(surrounding_line_range("hello", 5), 0..5);
+    }
+
+    #[test]
+    fn test_surrounding_line_range_multiline_code_lines() {
+        let code = "longest line here\nshort\nthird line";
+        assert_eq!(surrounding_line_range(code, 0), 0..17);
+        assert_eq!(surrounding_line_range(code, 5), 0..17);
+
+        let short_start = code.find("short").unwrap();
+        let short_end = short_start + "short".len();
+        assert_eq!(surrounding_line_range(code, short_start + 2), short_start..short_end);
+
+        let newline_after_short = short_end;
+        assert_eq!(
+            surrounding_line_range(code, newline_after_short),
+            short_start..short_end
+        );
+
+        let third_start = code.find("third line").unwrap();
+        assert_eq!(surrounding_line_range(code, third_start + 3), third_start..code.len());
+    }
+
+    #[test]
+    fn test_surrounding_line_range_at_newline_and_empty_lines() {
+        assert_eq!(surrounding_line_range("one\ntwo", 3), 0..3);
+        assert_eq!(surrounding_line_range("one\ntwo", 4), 4..7);
+        assert_eq!(surrounding_line_range("\n\n", 0), 0..0);
+        assert_eq!(surrounding_line_range("\n\n", 1), 1..1);
+        assert_eq!(surrounding_line_range("\n\n", 2), 2..2);
+        assert_eq!(surrounding_line_range("a\n\nb", 2), 2..2);
+    }
+
+    #[test]
+    fn test_surrounding_line_range_crlf() {
+        let text = "first\r\nsecond";
+        assert_eq!(surrounding_line_range(text, 1), 0..5);
+        assert_eq!(surrounding_line_range(text, 6), 0..5);
+        assert_eq!(surrounding_line_range(text, 8), 7..13);
+        assert_eq!(surrounding_line_range(text, 13), 7..13);
+    }
+
+    #[test]
+    fn test_surrounding_line_range_japanese_multibyte() {
+        let text = "こんにちは\n世界";
+        assert_eq!(surrounding_line_range(text, 0), 0..15);
+        assert_eq!(surrounding_line_range(text, 6), 0..15);
+        assert_eq!(surrounding_line_range(text, 15), 0..15);
+        assert_eq!(surrounding_line_range(text, 18), 16..22);
+        assert_eq!(surrounding_line_range(text, 999), 16..22);
     }
 }
