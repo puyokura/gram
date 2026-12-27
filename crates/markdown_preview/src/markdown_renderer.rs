@@ -12,12 +12,14 @@ use fs::normalize_path;
 use gpui::{
     AbsoluteLength, Animation, AnimationExt, AnyElement, App, AppContext as _, Context, Div, Element, ElementId,
     Entity, HighlightStyle, Hsla, ImageSource, InteractiveText, IntoElement, Keystroke, Modifiers, ParentElement,
-    Render, RenderImage, Resource, SharedString, Styled, StyledText, Task, TextStyle, WeakEntity, Window, div, img,
-    pulsating_between, rems,
+    Render, RenderImage, Resource, SharedString, Styled, StyledText, Task, TextLayout, TextStyle, WeakEntity, Window,
+    div, img, pulsating_between, rems,
 };
 use settings::Settings;
 use std::{
+    cell::RefCell,
     ops::{Mul, Range},
+    rc::Rc,
     sync::{Arc, OnceLock},
     time::Duration,
     vec,
@@ -31,6 +33,14 @@ use workspace::{OpenOptions, OpenVisible, Workspace};
 pub struct CheckboxClickedEvent {
     pub checked: bool,
     pub source_range: Range<usize>,
+}
+
+#[derive(Clone)]
+pub struct RenderedTextSegment {
+    pub block_ix: usize,
+    pub segment_ix: usize,
+    pub layout: TextLayout,
+    pub text: SharedString,
 }
 
 impl CheckboxClickedEvent {
@@ -187,6 +197,9 @@ pub struct RenderContext<'a> {
     fragment_jump_callback: Option<FragmentJumpCallback>,
     is_last_child: bool,
     mermaid_state: &'a MermaidState,
+    text_selection_collector: Option<Rc<RefCell<Vec<RenderedTextSegment>>>>,
+    text_selection_block_ix: usize,
+    next_text_segment_ix: usize,
 }
 
 impl<'a> RenderContext<'a> {
@@ -228,6 +241,42 @@ impl<'a> RenderContext<'a> {
             fragment_jump_callback: None,
             is_last_child: false,
             mermaid_state,
+            text_selection_collector: None,
+            text_selection_block_ix: 0,
+            next_text_segment_ix: 0,
+        }
+    }
+
+    pub fn with_text_selection_collector(
+        mut self,
+        block_ix: usize,
+        collector: Rc<RefCell<Vec<RenderedTextSegment>>>,
+    ) -> Self {
+        self.text_selection_collector = Some(collector);
+        self.text_selection_block_ix = block_ix;
+        self.next_text_segment_ix = 0;
+        self
+    }
+
+    fn reserve_text_segment_ix(&mut self) -> usize {
+        let segment_ix = self.next_text_segment_ix;
+        self.next_text_segment_ix += 1;
+        segment_ix
+    }
+
+    fn collect_text_segment(&mut self, layout: &TextLayout, text: SharedString) {
+        let segment_ix = self.reserve_text_segment_ix();
+        self.collect_reserved_text_segment(segment_ix, layout, text);
+    }
+
+    fn collect_reserved_text_segment(&mut self, segment_ix: usize, layout: &TextLayout, text: SharedString) {
+        if let Some(collector) = &self.text_selection_collector {
+            collector.borrow_mut().push(RenderedTextSegment {
+                block_ix: self.text_selection_block_ix,
+                segment_ix,
+                layout: layout.clone(),
+                text,
+            });
         }
     }
 
@@ -758,6 +807,7 @@ fn render_markdown_code_block(parsed: &ParsedMarkdownCodeBlock, cx: &mut RenderC
     } else {
         StyledText::new(parsed.contents.clone())
     };
+    cx.collect_text_segment(body.layout(), parsed.contents.clone());
 
     let copy_block_button = CopyButton::new("copy-codeblock", parsed.contents.clone())
         .tooltip_label("コードブロックをコピー")
@@ -781,6 +831,7 @@ fn render_markdown_code_block(parsed: &ParsedMarkdownCodeBlock, cx: &mut RenderC
 }
 
 fn render_mermaid_diagram(parsed: &ParsedMarkdownMermaidDiagram, cx: &mut RenderContext) -> AnyElement {
+    let segment_ix = cx.reserve_text_segment_ix();
     let cached = cx.mermaid_state.cache.get(&parsed.contents);
 
     if let Some(result) = cached.and_then(|c| c.render_image.get()) {
@@ -803,14 +854,17 @@ fn render_mermaid_diagram(parsed: &ParsedMarkdownMermaidDiagram, cx: &mut Render
                     ),
                 )
                 .into_any(),
-            Err(_) => cx
-                .with_common_p(div())
-                .px_3()
-                .py_3()
-                .bg(cx.code_block_background_color)
-                .rounded_sm()
-                .child(StyledText::new(parsed.contents.contents.clone()))
-                .into_any(),
+            Err(_) => {
+                let styled_text = StyledText::new(parsed.contents.contents.clone());
+                cx.collect_reserved_text_segment(segment_ix, styled_text.layout(), parsed.contents.contents.clone());
+                cx.with_common_p(div())
+                    .px_3()
+                    .py_3()
+                    .bg(cx.code_block_background_color)
+                    .rounded_sm()
+                    .child(styled_text)
+                    .into_any()
+            }
         }
     } else if let Some(fallback) = cached.and_then(|c| c.fallback_image.as_ref()) {
         cx.with_common_p(div())
@@ -922,56 +976,56 @@ fn render_markdown_text(parsed_new: &MarkdownParagraph, cx: &mut RenderContext) 
                 let link_callback = cx.link_clicked_callback.clone();
                 let jump_cb = cx.fragment_jump_callback.clone();
                 let workspace = workspace_clone.clone();
+                let styled_text =
+                    StyledText::new(parsed.contents.clone()).with_default_highlights(&text_style, highlights);
+                cx.collect_text_segment(styled_text.layout(), parsed.contents.clone());
                 let element = div()
                     .child(
-                        InteractiveText::new(
-                            element_id,
-                            StyledText::new(parsed.contents.clone()).with_default_highlights(&text_style, highlights),
-                        )
-                        .tooltip({
-                            let links = links.clone();
-                            let link_ranges = link_ranges.clone();
-                            move |idx, _, cx| {
-                                for (ix, range) in link_ranges.iter().enumerate() {
-                                    if range.contains(&idx) {
-                                        return Some(LinkPreview::new_entity(&links[ix].to_string(), cx).into());
-                                    }
-                                }
-                                None
-                            }
-                        })
-                        .on_click(link_ranges, move |clicked_range_ix, window, cx| {
-                            let link = &links[clicked_range_ix];
-                            if let Some(callback) = link_callback.clone() {
-                                callback(link.clone(), window, cx);
-                            } else {
-                                match link {
-                                    Link::Web { url } => cx.open_url(url),
-                                    Link::Fragment { id } => {
-                                        if let Some(jump_cb) = &jump_cb {
-                                            jump_cb(id, window, cx);
+                        InteractiveText::new(element_id, styled_text)
+                            .tooltip({
+                                let links = links.clone();
+                                let link_ranges = link_ranges.clone();
+                                move |idx, _, cx| {
+                                    for (ix, range) in link_ranges.iter().enumerate() {
+                                        if range.contains(&idx) {
+                                            return Some(LinkPreview::new_entity(&links[ix].to_string(), cx).into());
                                         }
                                     }
-                                    Link::Path { path, .. } => {
-                                        if let Some(workspace) = &workspace {
-                                            _ = workspace.update(cx, |workspace, cx| {
-                                                workspace
-                                                    .open_abs_path(
-                                                        normalize_path(path.clone().as_path()),
-                                                        OpenOptions {
-                                                            visible: Some(OpenVisible::None),
-                                                            ..Default::default()
-                                                        },
-                                                        window,
-                                                        cx,
-                                                    )
-                                                    .detach();
-                                            });
+                                    None
+                                }
+                            })
+                            .on_click(link_ranges, move |clicked_range_ix, window, cx| {
+                                let link = &links[clicked_range_ix];
+                                if let Some(callback) = link_callback.clone() {
+                                    callback(link.clone(), window, cx);
+                                } else {
+                                    match link {
+                                        Link::Web { url } => cx.open_url(url),
+                                        Link::Fragment { id } => {
+                                            if let Some(jump_cb) = &jump_cb {
+                                                jump_cb(id, window, cx);
+                                            }
+                                        }
+                                        Link::Path { path, .. } => {
+                                            if let Some(workspace) = &workspace {
+                                                _ = workspace.update(cx, |workspace, cx| {
+                                                    workspace
+                                                        .open_abs_path(
+                                                            normalize_path(path.clone().as_path()),
+                                                            OpenOptions {
+                                                                visible: Some(OpenVisible::None),
+                                                                ..Default::default()
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        )
+                                                        .detach();
+                                                });
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        }),
+                            }),
                     )
                     .into_any();
                 any_element.push(element);
@@ -1131,6 +1185,72 @@ fn list_item_prefix(order: usize, ordered: bool, depth: usize) -> String {
         let depth = depth.min(BULLETS.len() - 1);
         let bullet = BULLETS[depth];
         format!("{} ", bullet)
+    }
+}
+
+/// Returns the text segments of a block in exactly the order in which
+/// [`render_markdown_block`] constructs its `StyledText` elements.
+pub fn extract_block_text_segments(block: &ParsedMarkdownElement) -> Vec<String> {
+    let mut segments = Vec::new();
+    extract_block_text_segments_into(block, &mut segments);
+    segments
+}
+
+fn extract_block_text_segments_into(block: &ParsedMarkdownElement, segments: &mut Vec<String>) {
+    use ParsedMarkdownElement::*;
+    match block {
+        Paragraph(paragraph) => extract_markdown_text_segments(paragraph, segments),
+        Heading(heading) => extract_markdown_text_segments(&heading.contents, segments),
+        ListItem(list_item) => {
+            for child in &list_item.content {
+                extract_block_text_segments_into(child, segments);
+            }
+        }
+        Table(table) => {
+            let actual_header_column_count = calculate_table_columns_count(&table.header);
+            let actual_body_column_count = calculate_table_columns_count(&table.body);
+            let max_column_count = std::cmp::max(actual_header_column_count, actual_body_column_count);
+            let total_rows = table.header.len() + table.body.len();
+            let mut grid_occupied = vec![vec![false; max_column_count]; total_rows];
+
+            for (row_idx, row) in table.header.iter().chain(table.body.iter()).enumerate() {
+                let mut col_idx = 0;
+                for cell in row.columns.iter() {
+                    while col_idx < max_column_count && grid_occupied[row_idx][col_idx] {
+                        col_idx += 1;
+                    }
+                    if col_idx >= max_column_count {
+                        break;
+                    }
+                    extract_markdown_text_segments(&cell.children, segments);
+                    if row_idx < total_rows && col_idx < max_column_count {
+                        grid_occupied[row_idx][col_idx] = true;
+                    }
+                    col_idx += 1;
+                }
+            }
+
+            if let Some(caption) = table.caption.as_ref() {
+                extract_markdown_text_segments(caption, segments);
+            }
+        }
+        BlockQuote(block_quote) => {
+            for child in &block_quote.children {
+                extract_block_text_segments_into(child, segments);
+            }
+        }
+        CodeBlock(code_block) => segments.push(code_block.contents.to_string()),
+        MermaidDiagram(mermaid) => segments.push(mermaid.contents.contents.to_string()),
+        HorizontalRule(_) => {}
+        Image(_) => {}
+    }
+}
+
+fn extract_markdown_text_segments(paragraph: &MarkdownParagraph, segments: &mut Vec<String>) {
+    for chunk in paragraph {
+        if let MarkdownParagraphChunk::Text(text) = chunk {
+            segments.push(text.contents.to_string());
+        }
     }
 }
 

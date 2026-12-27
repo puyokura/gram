@@ -1,4 +1,7 @@
+use std::cell::RefCell;
 use std::cmp::min;
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{ops::Range, path::PathBuf};
@@ -7,13 +10,15 @@ use anyhow::Result;
 use editor::scroll::Autoscroll;
 use editor::{Editor, EditorEvent, MultiBufferOffset, SelectionEffects};
 use gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, IsZero,
-    ListOffset, ListState, ParentElement, Render, RetainAllImageCache, Styled, Subscription, Task, WeakEntity, Window,
-    list,
+    App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Edges,
+    Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, IsZero, LayoutId, List, ListOffset, ListPrepaintState,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    RetainAllImageCache, Styled, Subscription, Task, WeakEntity, Window, list, point, px, quad,
 };
 use language::LanguageRegistry;
 use settings::Settings;
-use theme::ThemeSettings;
+use theme::{ActiveTheme, ThemeSettings};
 use ui::{WithScrollbar, prelude::*};
 use workspace::item::{Item, ItemHandle};
 use workspace::{Pane, Workspace};
@@ -26,11 +31,55 @@ use crate::{
     OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollPageDown, ScrollPageUp,
     markdown_elements::ParsedMarkdown,
     markdown_parser::{parse_markdown, parse_markdown_sync},
-    markdown_renderer::{RenderContext, render_markdown_block},
+    markdown_renderer::{RenderContext, RenderedTextSegment, extract_block_text_segments, render_markdown_block},
 };
 use crate::{ScrollDown, ScrollDownByItem, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
 
 const REPARSE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SelectionPoint {
+    block_ix: usize,
+    segment_ix: usize,
+    byte_offset: usize,
+}
+
+impl SelectionPoint {
+    const START: Self = Self {
+        block_ix: 0,
+        segment_ix: 0,
+        byte_offset: 0,
+    };
+
+    fn key(self) -> (usize, usize) {
+        (self.block_ix, self.segment_ix)
+    }
+}
+
+#[derive(Default)]
+struct PreviewSelection {
+    anchor: Option<SelectionPoint>,
+    head: Option<SelectionPoint>,
+    dragging: bool,
+}
+
+impl PreviewSelection {
+    fn clear(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.dragging = false;
+    }
+
+    fn ordered(&self) -> Option<(SelectionPoint, SelectionPoint)> {
+        let anchor = self.anchor?;
+        let head = self.head?;
+        if anchor <= head {
+            Some((anchor, head))
+        } else {
+            Some((head, anchor))
+        }
+    }
+}
 
 pub struct MarkdownPreviewView {
     workspace: WeakEntity<Workspace>,
@@ -45,6 +94,8 @@ pub struct MarkdownPreviewView {
     mermaid_state: MermaidState,
     parsing_markdown_task: Option<Task<Result<()>>>,
     mode: MarkdownPreviewMode,
+    selection: Rc<RefCell<PreviewSelection>>,
+    rendered_texts: Rc<RefCell<Vec<RenderedTextSegment>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,6 +273,8 @@ impl MarkdownPreviewView {
                 parsing_markdown_task: None,
                 image_cache: RetainAllImageCache::new(cx),
                 mode,
+                selection: Rc::new(RefCell::new(PreviewSelection::default())),
+                rendered_texts: Rc::new(RefCell::new(Vec::new())),
             };
 
             this.set_editor(active_editor, window, cx);
@@ -273,6 +326,9 @@ impl MarkdownPreviewView {
         {
             return;
         }
+
+        self.selection.borrow_mut().clear();
+        self.rendered_texts.borrow_mut().clear();
 
         let subscription = cx.subscribe_in(&editor, window, |this, editor, event: &EditorEvent, window, cx| {
             match event {
@@ -374,6 +430,9 @@ impl MarkdownPreviewView {
                 view.mermaid_state.update(&contents, cx);
                 let markdown_blocks_count = contents.children.len();
                 let is_same_source = view.source_text.as_deref() == Some(source_text.as_str());
+                if !is_same_source {
+                    view.selection.borrow_mut().clear();
+                }
                 let old_count = view.list_state.item_count();
                 let scroll_top = view.list_state.logical_scroll_top();
                 view.contents = Some(contents);
@@ -559,6 +618,591 @@ impl MarkdownPreviewView {
             }
         }
     }
+
+    fn last_selectable_point(&self) -> Option<SelectionPoint> {
+        let contents = self.contents.as_ref()?;
+        for (block_ix, block) in contents.children.iter().enumerate().rev() {
+            let segments = extract_block_text_segments(block);
+            if let Some((segment_ix, text)) = segments.iter().enumerate().next_back() {
+                return Some(SelectionPoint {
+                    block_ix,
+                    segment_ix,
+                    byte_offset: text.len(),
+                });
+            }
+        }
+        None
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection.borrow().ordered()?;
+        if start >= end {
+            return None;
+        }
+        let contents = self.contents.as_ref()?;
+        if contents.children.is_empty() {
+            return None;
+        }
+
+        let start_key = start.key();
+        let end_key = end.key();
+        let start_block = start.block_ix;
+        let end_block = end.block_ix.min(contents.children.len() - 1);
+        let mut pieces: Vec<(usize, String)> = Vec::new();
+
+        for block_ix in start_block..=end_block {
+            let Some(block) = contents.children.get(block_ix) else {
+                continue;
+            };
+            for (segment_ix, text) in extract_block_text_segments(block).into_iter().enumerate() {
+                let key = (block_ix, segment_ix);
+                if key < start_key || key > end_key {
+                    continue;
+                }
+                let len = text.len();
+                let raw_start = if key == start_key { start.byte_offset } else { 0 };
+                let raw_end = if key == end_key { end.byte_offset } else { len };
+                let from = floor_char_boundary(&text, raw_start.min(len));
+                let to = floor_char_boundary(&text, raw_end.min(len));
+                if from < to {
+                    pieces.push((block_ix, text[from..to].to_string()));
+                }
+            }
+        }
+
+        if pieces.is_empty() {
+            return None;
+        }
+        let mut result = String::new();
+        let mut previous_block = None;
+        for (block_ix, piece) in pieces {
+            if let Some(previous_block) = previous_block {
+                if previous_block == block_ix {
+                    result.push('\n');
+                } else {
+                    result.push_str("\n\n");
+                }
+            }
+            result.push_str(&piece);
+            previous_block = Some(block_ix);
+        }
+        Some(result)
+    }
+
+    fn copy(&mut self, _: &markdown::Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn select_all(&mut self, _: &editor::actions::SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(end) = self.last_selectable_point() {
+            let mut selection = self.selection.borrow_mut();
+            selection.anchor = Some(SelectionPoint::START);
+            selection.head = Some(end);
+            selection.dragging = false;
+        }
+        cx.notify();
+    }
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn previous_char_boundary(text: &str, index: usize) -> usize {
+    if index == 0 {
+        return 0;
+    }
+    text[..index.min(text.len())]
+        .char_indices()
+        .next_back()
+        .map(|(ix, _)| ix)
+        .unwrap_or(0)
+}
+
+fn surrounding_word_range(text: &str, byte_index: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let mut index = floor_char_boundary(text, byte_index);
+    let character = if index < text.len() {
+        let character = text[index..].chars().next().unwrap();
+        if character.is_whitespace() && index > 0 {
+            let previous_start = previous_char_boundary(text, index);
+            let previous = text[previous_start..].chars().next().unwrap();
+            if !previous.is_whitespace() {
+                index = previous_start;
+                previous
+            } else {
+                character
+            }
+        } else {
+            character
+        }
+    } else {
+        let previous_start = previous_char_boundary(text, index);
+        if previous_start == index {
+            return index..index;
+        }
+        index = previous_start;
+        text[index..].chars().next().unwrap()
+    };
+
+    if character.is_whitespace() {
+        return index..index + character.len_utf8();
+    }
+
+    let mut start = index;
+    while start > 0 {
+        let previous = previous_char_boundary(text, start);
+        let character = text[previous..].chars().next().unwrap();
+        if character.is_whitespace() {
+            break;
+        }
+        start = previous;
+    }
+
+    let mut end = index + character.len_utf8();
+    while end < text.len() {
+        let character = text[end..].chars().next().unwrap();
+        if character.is_whitespace() {
+            break;
+        }
+        end += character.len_utf8();
+    }
+
+    start..end
+}
+
+fn hit_test_segment_exact(
+    segments: &[RenderedTextSegment],
+    position: Point<Pixels>,
+) -> Option<(&RenderedTextSegment, usize)> {
+    for segment in segments {
+        if segment.text.is_empty() {
+            continue;
+        }
+        if segment.layout.bounds().contains(&position) {
+            let index = match segment.layout.index_for_position(position) {
+                Ok(index) | Err(index) => index,
+            };
+            return Some((segment, index));
+        }
+    }
+    None
+}
+
+fn hit_test_segment_nearest(
+    segments: &[RenderedTextSegment],
+    position: Point<Pixels>,
+) -> Option<(&RenderedTextSegment, usize)> {
+    let mut best: Option<(&RenderedTextSegment, (f32, f32, f32))> = None;
+    for segment in segments {
+        if segment.text.is_empty() {
+            continue;
+        }
+        let bounds = segment.layout.bounds();
+        let dx = if position.x < bounds.left() {
+            f32::from(bounds.left() - position.x)
+        } else if position.x > bounds.right() {
+            f32::from(position.x - bounds.right())
+        } else {
+            0.
+        };
+        let dy = if position.y < bounds.top() {
+            f32::from(bounds.top() - position.y)
+        } else if position.y > bounds.bottom() {
+            f32::from(position.y - bounds.bottom())
+        } else {
+            0.
+        };
+        let score = (dx * dx + dy * dy, dy, dx);
+        if best.is_none_or(|(_, best_score)| score < best_score) {
+            best = Some((segment, score));
+        }
+    }
+
+    let (segment, _) = best?;
+    let index = match segment.layout.index_for_position(position) {
+        Ok(index) | Err(index) => index,
+    };
+    Some((segment, index))
+}
+
+fn filter_visible_segments(
+    raw: &[RenderedTextSegment],
+    list_state: &ListState,
+    viewport: Bounds<Pixels>,
+) -> Vec<RenderedTextSegment> {
+    let mut seen = HashSet::new();
+    let mut filtered = Vec::new();
+    for segment in raw.iter().rev() {
+        if !seen.insert((segment.block_ix, segment.segment_ix)) {
+            continue;
+        }
+        let Some(item_bounds) = list_state.bounds_for_item(segment.block_ix) else {
+            continue;
+        };
+        if !item_bounds.intersects(&viewport) {
+            continue;
+        }
+        filtered.push(segment.clone());
+    }
+    filtered.reverse();
+    filtered
+}
+
+fn paint_segment_selection(
+    layout: &gpui::TextLayout,
+    start: usize,
+    end: usize,
+    clip_bounds: Bounds<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let Some(start_position) = layout.position_for_index(start) else {
+        return;
+    };
+    let Some(end_position) = layout.position_for_index(end) else {
+        return;
+    };
+    let layout_bounds = layout.bounds();
+    let line_height = layout.line_height();
+    let clip_bounds = clip_bounds.intersect(&layout_bounds);
+
+    let paint_rect = |window: &mut Window, top_left: Point<Pixels>, bottom_right: Point<Pixels>| {
+        let rect = Bounds::from_corners(top_left, bottom_right).intersect(&clip_bounds);
+        if rect.size.width > px(0.) && rect.size.height > px(0.) {
+            window.paint_quad(quad(
+                rect,
+                Pixels::ZERO,
+                color,
+                Edges::default(),
+                Hsla::transparent_black(),
+                BorderStyle::default(),
+            ));
+        }
+    };
+
+    if start_position.y == end_position.y {
+        if end_position.x > start_position.x {
+            paint_rect(
+                window,
+                start_position,
+                point(end_position.x, end_position.y + line_height),
+            );
+        }
+    } else if end_position.y > start_position.y {
+        paint_rect(
+            window,
+            start_position,
+            point(layout_bounds.right(), start_position.y + line_height),
+        );
+        if end_position.y > start_position.y + line_height {
+            paint_rect(
+                window,
+                point(layout_bounds.left(), start_position.y + line_height),
+                point(layout_bounds.right(), end_position.y),
+            );
+        }
+        paint_rect(
+            window,
+            point(layout_bounds.left(), end_position.y),
+            point(end_position.x, end_position.y + line_height),
+        );
+    }
+}
+
+fn paint_selection_overlay(
+    segments: &[RenderedTextSegment],
+    start: SelectionPoint,
+    end: SelectionPoint,
+    clip_bounds: Bounds<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    if start >= end {
+        return;
+    }
+    let start_key = start.key();
+    let end_key = end.key();
+    for segment in segments {
+        let key = (segment.block_ix, segment.segment_ix);
+        if key < start_key || key > end_key {
+            continue;
+        }
+        let text = segment.text.as_ref();
+        if text.is_empty() {
+            continue;
+        }
+        let start_offset = if key == start_key { start.byte_offset } else { 0 };
+        let end_offset = if key == end_key { end.byte_offset } else { text.len() };
+        let from = floor_char_boundary(text, start_offset.min(text.len()));
+        let to = floor_char_boundary(text, end_offset.min(text.len()));
+        if from >= to {
+            continue;
+        }
+        paint_segment_selection(&segment.layout, from, to, clip_bounds, color, window);
+    }
+}
+
+struct PreviewSelectionLayer {
+    inner: List,
+    selection: Rc<RefCell<PreviewSelection>>,
+    rendered_texts: Rc<RefCell<Vec<RenderedTextSegment>>>,
+    list_state: ListState,
+    focus_handle: FocusHandle,
+}
+
+struct PreviewSelectionPrepaintState {
+    hitbox: Hitbox,
+    segment_hitboxes: Vec<Hitbox>,
+    segments: Rc<Vec<RenderedTextSegment>>,
+    list_prepaint: ListPrepaintState,
+    bounds: Bounds<Pixels>,
+}
+
+impl IntoElement for PreviewSelectionLayer {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PreviewSelectionLayer {
+    type RequestLayoutState = ();
+    type PrepaintState = PreviewSelectionPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.rendered_texts.borrow_mut().clear();
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let list_prepaint = self
+            .inner
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+
+        let filtered = {
+            let raw = self.rendered_texts.borrow();
+            filter_visible_segments(&raw, &self.list_state, bounds)
+        };
+        *self.rendered_texts.borrow_mut() = filtered.clone();
+        let segments = Rc::new(filtered);
+
+        let mut segment_hitboxes = Vec::new();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for segment in segments.iter() {
+                if segment.text.is_empty() {
+                    continue;
+                }
+                let segment_bounds = segment.layout.bounds().intersect(&bounds);
+                if segment_bounds.size.width > px(0.) && segment_bounds.size.height > px(0.) {
+                    segment_hitboxes.push(window.insert_hitbox(segment_bounds, HitboxBehavior::Normal));
+                }
+            }
+        });
+
+        PreviewSelectionPrepaintState {
+            hitbox,
+            segment_hitboxes,
+            segments,
+            list_prepaint,
+            bounds,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for hitbox in &prepaint.segment_hitboxes {
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        }
+
+        self.inner.paint(
+            id,
+            inspector_id,
+            prepaint.bounds,
+            request_layout,
+            &mut prepaint.list_prepaint,
+            window,
+            cx,
+        );
+
+        let current_view = window.current_view();
+        let segments = prepaint.segments.clone();
+        let layer_bounds = prepaint.bounds;
+
+        window.on_mouse_event({
+            let selection_state = self.selection.clone();
+            let segments = segments.clone();
+            let hitbox = prepaint.hitbox.clone();
+            let focus_handle = self.focus_handle.clone();
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                if !hitbox.is_hovered(window) || event.modifiers.secondary() {
+                    return;
+                }
+                let (anchor, head, stop_propagation) = if event.click_count >= 2 {
+                    let Some((segment, index)) = hit_test_segment_exact(&segments, event.position) else {
+                        return;
+                    };
+                    let text = segment.text.as_ref();
+                    let index = floor_char_boundary(text, index.min(text.len()));
+                    if event.click_count == 2 {
+                        let range = surrounding_word_range(text, index);
+                        (
+                            SelectionPoint {
+                                block_ix: segment.block_ix,
+                                segment_ix: segment.segment_ix,
+                                byte_offset: range.start,
+                            },
+                            SelectionPoint {
+                                block_ix: segment.block_ix,
+                                segment_ix: segment.segment_ix,
+                                byte_offset: range.end,
+                            },
+                            true,
+                        )
+                    } else {
+                        (
+                            SelectionPoint {
+                                block_ix: segment.block_ix,
+                                segment_ix: segment.segment_ix,
+                                byte_offset: 0,
+                            },
+                            SelectionPoint {
+                                block_ix: segment.block_ix,
+                                segment_ix: segment.segment_ix,
+                                byte_offset: text.len(),
+                            },
+                            true,
+                        )
+                    }
+                } else {
+                    let Some((segment, index)) = hit_test_segment_nearest(&segments, event.position) else {
+                        return;
+                    };
+                    let text = segment.text.as_ref();
+                    let byte_offset = floor_char_boundary(text, index.min(text.len()));
+                    let point = SelectionPoint {
+                        block_ix: segment.block_ix,
+                        segment_ix: segment.segment_ix,
+                        byte_offset,
+                    };
+                    (point, point, false)
+                };
+                {
+                    let mut selection = selection_state.borrow_mut();
+                    selection.anchor = Some(anchor);
+                    selection.head = Some(head);
+                    selection.dragging = true;
+                }
+                window.focus(&focus_handle, cx);
+                if stop_propagation {
+                    cx.stop_propagation();
+                }
+                cx.notify(current_view);
+            }
+        });
+
+        window.on_mouse_event({
+            let selection_state = self.selection.clone();
+            let segments = segments.clone();
+            move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || !event.dragging() {
+                    return;
+                }
+                if !selection_state.borrow().dragging {
+                    return;
+                }
+                let Some((segment, index)) = hit_test_segment_nearest(&segments, event.position) else {
+                    return;
+                };
+                let byte_offset = floor_char_boundary(segment.text.as_ref(), index.min(segment.text.len()));
+                let head = SelectionPoint {
+                    block_ix: segment.block_ix,
+                    segment_ix: segment.segment_ix,
+                    byte_offset,
+                };
+                let changed = {
+                    let mut selection = selection_state.borrow_mut();
+                    if selection.head == Some(head) {
+                        false
+                    } else {
+                        selection.head = Some(head);
+                        true
+                    }
+                };
+                if changed {
+                    cx.notify(current_view);
+                }
+            }
+        });
+
+        window.on_mouse_event({
+            let selection_state = self.selection.clone();
+            move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                let was_dragging = {
+                    let mut selection = selection_state.borrow_mut();
+                    let was_dragging = selection.dragging;
+                    selection.dragging = false;
+                    was_dragging
+                };
+                if was_dragging {
+                    cx.notify(current_view);
+                }
+            }
+        });
+
+        if let Some((start, end)) = self.selection.borrow().ordered() {
+            let color = cx.theme().colors().element_selection_background;
+            window.with_content_mask(Some(ContentMask { bounds: layer_bounds }), |window| {
+                paint_selection_overlay(&segments, start, end, layer_bounds, color, window);
+            });
+        }
+    }
 }
 
 impl Focusable for MarkdownPreviewView {
@@ -613,102 +1257,112 @@ impl Render for MarkdownPreviewView {
             .on_action(cx.listener(MarkdownPreviewView::scroll_down_by_item))
             .on_action(cx.listener(MarkdownPreviewView::scroll_to_top))
             .on_action(cx.listener(MarkdownPreviewView::scroll_to_bottom))
+            .on_action(cx.listener(MarkdownPreviewView::copy))
+            .on_action(cx.listener(MarkdownPreviewView::select_all))
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .p_4()
             .text_size(buffer_size)
             .line_height(relative(buffer_line_height.value()))
-            .child(div().flex_grow().map(|this| {
-                this.child(
-                    list(
-                        self.list_state.clone(),
-                        cx.processor(|this, ix, window, cx| {
-                            let Some(contents) = &this.contents else {
-                                return div().into_any();
-                            };
+            .child(div().flex_grow().child({
+                let selection = self.selection.clone();
+                let rendered_texts = self.rendered_texts.clone();
+                let list_state = self.list_state.clone();
+                let focus_handle = self.focus_handle.clone();
+                let inner = list(
+                    self.list_state.clone(),
+                    cx.processor(|this, ix, window, cx| {
+                        let Some(contents) = &this.contents else {
+                            return div().into_any();
+                        };
 
-                            let mut render_cx =
-                                RenderContext::new(Some(this.workspace.clone()), &this.mermaid_state, window, cx)
-                                    .with_fragment_jump_callback(cx.listener(move |this, id: &str, window, cx| {
-                                        this.scroll_to_heading(id, window, cx);
-                                        cx.notify();
-                                    }))
-                                    .with_checkbox_clicked_callback(cx.listener(
-                                        move |this, e: &CheckboxClickedEvent, window, cx| {
-                                            if let Some(editor) = this.active_editor.as_ref().map(|s| s.editor.clone())
-                                            {
-                                                editor.update(cx, |editor, cx| {
-                                                    let task_marker = if e.checked() { "[x]" } else { "[ ]" };
-
-                                                    editor.edit(
-                                                        [(
-                                                            MultiBufferOffset(e.source_range().start)
-                                                                ..MultiBufferOffset(e.source_range().end),
-                                                            task_marker,
-                                                        )],
-                                                        cx,
-                                                    );
-                                                });
-                                                this.parse_markdown_from_active_editor(false, window, cx);
-                                                cx.notify();
-                                            }
-                                        },
-                                    ));
-
-                            let block = contents.children.get(ix).unwrap();
-                            let rendered_block = render_markdown_block(block, &mut render_cx, window, cx);
-
-                            let should_apply_padding =
-                                Self::should_apply_padding_between(block, contents.children.get(ix + 1));
-
-                            let selected_block = this.selected_block;
-                            let scaled_rems = render_cx.scaled_rems(1.0);
-                            div()
-                                .id(ix)
-                                .when(should_apply_padding, |this| this.pb(render_cx.scaled_rems(0.75)))
-                                .group("markdown-block")
-                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                    if event.click_count() == 2
-                                        && let Some(source_range) = this
-                                            .contents
-                                            .as_ref()
-                                            .and_then(|c| c.children.get(ix))
-                                            .and_then(|block: &ParsedMarkdownElement| block.source_range())
-                                    {
-                                        this.move_cursor_to_block(
-                                            window,
-                                            cx,
-                                            MultiBufferOffset(source_range.start)
-                                                ..MultiBufferOffset(source_range.start),
-                                        );
-                                    }
+                        let mut render_cx =
+                            RenderContext::new(Some(this.workspace.clone()), &this.mermaid_state, window, cx)
+                                .with_text_selection_collector(ix, this.rendered_texts.clone())
+                                .with_fragment_jump_callback(cx.listener(move |this, id: &str, window, cx| {
+                                    this.scroll_to_heading(id, window, cx);
+                                    cx.notify();
                                 }))
-                                .map(move |container| {
-                                    let indicator = div()
-                                        .h_full()
-                                        .w(px(4.0))
-                                        .when(ix == selected_block, |this| this.bg(cx.theme().colors().border))
-                                        .group_hover("markdown-block", |s| {
-                                            if ix == selected_block {
-                                                s
-                                            } else {
-                                                s.bg(cx.theme().colors().border_variant)
-                                            }
-                                        })
-                                        .rounded_xs();
+                                .with_checkbox_clicked_callback(cx.listener(
+                                    move |this, e: &CheckboxClickedEvent, window, cx| {
+                                        if let Some(editor) = this.active_editor.as_ref().map(|s| s.editor.clone()) {
+                                            editor.update(cx, |editor, cx| {
+                                                let task_marker = if e.checked() { "[x]" } else { "[ ]" };
 
-                                    container.child(
-                                        div()
-                                            .relative()
-                                            .child(div().pl(scaled_rems).child(rendered_block))
-                                            .child(indicator.absolute().left_0().top_0()),
-                                    )
-                                })
-                                .into_any()
-                        }),
-                    )
-                    .size_full(),
+                                                editor.edit(
+                                                    [(
+                                                        MultiBufferOffset(e.source_range().start)
+                                                            ..MultiBufferOffset(e.source_range().end),
+                                                        task_marker,
+                                                    )],
+                                                    cx,
+                                                );
+                                            });
+                                            this.parse_markdown_from_active_editor(false, window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                ));
+
+                        let block = contents.children.get(ix).unwrap();
+                        let rendered_block = render_markdown_block(block, &mut render_cx, window, cx);
+
+                        let should_apply_padding =
+                            Self::should_apply_padding_between(block, contents.children.get(ix + 1));
+
+                        let selected_block = this.selected_block;
+                        let scaled_rems = render_cx.scaled_rems(1.0);
+                        div()
+                            .id(ix)
+                            .when(should_apply_padding, |this| this.pb(render_cx.scaled_rems(0.75)))
+                            .group("markdown-block")
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                if event.click_count() == 2
+                                    && let Some(source_range) = this
+                                        .contents
+                                        .as_ref()
+                                        .and_then(|c| c.children.get(ix))
+                                        .and_then(|block: &ParsedMarkdownElement| block.source_range())
+                                {
+                                    this.move_cursor_to_block(
+                                        window,
+                                        cx,
+                                        MultiBufferOffset(source_range.start)..MultiBufferOffset(source_range.start),
+                                    );
+                                }
+                            }))
+                            .map(move |container| {
+                                let indicator = div()
+                                    .h_full()
+                                    .w(px(4.0))
+                                    .when(ix == selected_block, |this| this.bg(cx.theme().colors().border))
+                                    .group_hover("markdown-block", |s| {
+                                        if ix == selected_block {
+                                            s
+                                        } else {
+                                            s.bg(cx.theme().colors().border_variant)
+                                        }
+                                    })
+                                    .rounded_xs();
+
+                                container.child(
+                                    div()
+                                        .relative()
+                                        .child(div().pl(scaled_rems).child(rendered_block))
+                                        .child(indicator.absolute().left_0().top_0()),
+                                )
+                            })
+                            .into_any()
+                    }),
                 )
+                .size_full();
+                PreviewSelectionLayer {
+                    inner,
+                    selection,
+                    rendered_texts,
+                    list_state,
+                    focus_handle,
+                }
             }))
             .vertical_scrollbar_for(&self.list_state, window, cx)
     }
@@ -718,8 +1372,8 @@ impl Render for MarkdownPreviewView {
 mod tests {
     use super::*;
     use gpui::{
-        ListAlignment, Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point,
-        px, size,
+        ListAlignment, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollWheelEvent,
+        TestAppContext, VisualTestContext, point, px, size,
     };
     use settings::SettingsStore;
     use std::cell::{Cell, RefCell};
@@ -1289,6 +1943,349 @@ mod tests {
         assert!(
             offset_after.item_ix > 0 || offset_after.offset_in_item > px(0.),
             "expected a highlight-only refresh not to drop the next wheel event before paint, got {offset_after:?}"
+        );
+    }
+
+    fn focus_preview(preview: &Entity<MarkdownPreviewView>, visual: &mut VisualTestContext) {
+        let focus_handle = preview.read_with(visual, |view, _| view.focus_handle.clone());
+        visual.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+        });
+        visual.run_until_parked();
+    }
+
+    fn selection_markdown() -> &'static str {
+        "# 見出しタイトル\n\nこんにちは世界 with ASCII words\n\n```\nfn main() { println!(\"hello\"); }\n```\n\n| ColA | ColB |\n| --- | --- |\n| CellX | CellY |\n"
+    }
+
+    fn segment_text(
+        preview: &Entity<MarkdownPreviewView>,
+        visual: &VisualTestContext,
+        block_ix: usize,
+        segment_ix: usize,
+    ) -> String {
+        preview.read_with(visual, |view, _| {
+            let block = &view.contents.as_ref().expect("expected contents to be parsed").children[block_ix];
+            extract_block_text_segments(block)[segment_ix].clone()
+        })
+    }
+
+    fn segment_position(
+        preview: &Entity<MarkdownPreviewView>,
+        visual: &VisualTestContext,
+        block_ix: usize,
+        segment_ix: usize,
+        byte_offset: usize,
+    ) -> gpui::Point<Pixels> {
+        preview.read_with(visual, |view, _| {
+            let segments = view.rendered_texts.borrow();
+            let segment = segments
+                .iter()
+                .find(|segment| segment.block_ix == block_ix && segment.segment_ix == segment_ix)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected rendered segment block {block_ix} segment {segment_ix} to be visible, rendered={:?}",
+                        segments
+                            .iter()
+                            .map(|segment| (segment.block_ix, segment.segment_ix))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let position = segment
+                .layout
+                .position_for_index(byte_offset)
+                .unwrap_or_else(|| panic!("expected position for offset {byte_offset}"));
+            point(position.x, position.y + segment.layout.line_height() / 2.)
+        })
+    }
+
+    fn drag_select(visual: &mut VisualTestContext, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) {
+        visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    }
+
+    async fn render_selection_preview(
+        cx: &mut TestAppContext,
+        markdown: &str,
+    ) -> (Entity<MarkdownPreviewView>, VisualTestContext) {
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let (preview, mut visual) = build_preview_view(cx, markdown, language_registry).await;
+        visual.draw(
+            point(px(0.), px(0.)),
+            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
+            |_, _| preview.clone().into_any_element(),
+        );
+        visual.run_until_parked();
+        (preview, visual)
+    }
+
+    #[gpui::test]
+    async fn test_drag_selection_copies_ascii_and_japanese_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
+        let paragraph = segment_text(&preview, &visual, 1, 0);
+        assert_eq!(paragraph, "こんにちは世界 with ASCII words");
+
+        let japanese = "こんにちは";
+        let japanese_start = paragraph.find(japanese).unwrap();
+        let japanese_end = japanese_start + japanese.len();
+        let from = segment_position(&preview, &visual, 1, 0, japanese_start);
+        let to = segment_position(&preview, &visual, 1, 0, japanese_end);
+        drag_select(&mut visual, from, to);
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(japanese),
+            "expected multibyte Japanese drag selection to copy exact characters"
+        );
+
+        let ascii = "ASCII";
+        let ascii_start = paragraph.find(ascii).unwrap();
+        let ascii_end = ascii_start + ascii.len();
+        let from = segment_position(&preview, &visual, 1, 0, ascii_start);
+        let to = segment_position(&preview, &visual, 1, 0, ascii_end);
+        drag_select(&mut visual, from, to);
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(ascii),
+            "expected ASCII drag selection to copy exact word"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_drag_selection_copies_code_block_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
+        let code = segment_text(&preview, &visual, 2, 0);
+        assert_eq!(code, "fn main() { println!(\"hello\"); }");
+
+        let snippet = "println!";
+        let start = code.find(snippet).unwrap();
+        let end = start + snippet.len();
+        let from = segment_position(&preview, &visual, 2, 0, start);
+        let to = segment_position(&preview, &visual, 2, 0, end);
+        drag_select(&mut visual, from, to);
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(snippet),
+            "expected drag selection inside code block to copy the exact snippet"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_multi_block_drag_selection_copies_both_blocks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
+        let heading = segment_text(&preview, &visual, 0, 0);
+        assert_eq!(heading, "見出しタイトル");
+        let paragraph = segment_text(&preview, &visual, 1, 0);
+        let japanese = "こんにちは世界";
+        let end_offset = paragraph.find(japanese).unwrap() + japanese.len();
+
+        let from = segment_position(&preview, &visual, 0, 0, 0);
+        let to = segment_position(&preview, &visual, 1, 0, end_offset);
+        drag_select(&mut visual, from, to);
+        visual.dispatch_action(markdown::Copy);
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("見出しタイトル\n\nこんにちは世界"),
+            "expected multi-block drag selection to join heading and paragraph with a blank line"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_double_click_selects_japanese_word_and_copies(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
+        let position = segment_position(&preview, &visual, 1, 0, 12);
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("こんにちは世界"),
+            "expected double click in Japanese text to select a UTF-8 safe word"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_triple_click_selects_entire_segment_and_copies(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
+        let paragraph = segment_text(&preview, &visual, 1, 0);
+        let position = segment_position(&preview, &visual, 1, 0, 6);
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        visual.dispatch_action(markdown::Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(paragraph.as_str()),
+            "expected triple click to select and copy the entire line segment"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_drag_selection_across_wrapped_lines_copies_exact_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let paragraph = "wrapping words ".repeat(80);
+        let markdown = paragraph.trim_end().to_string();
+        let (preview, mut visual) = render_selection_preview(cx, &markdown).await;
+        let rendered = segment_text(&preview, &visual, 0, 0);
+        assert_eq!(rendered, markdown);
+
+        let layout_lines = preview.read_with(&visual, |view, _| {
+            let segments = view.rendered_texts.borrow();
+            let segment = segments
+                .iter()
+                .find(|segment| segment.block_ix == 0 && segment.segment_ix == 0)
+                .expect("expected rendered paragraph");
+            let bounds = segment.layout.bounds();
+            bounds.size.height / segment.layout.line_height()
+        });
+        assert!(
+            layout_lines > 2.,
+            "expected the test paragraph to wrap across multiple lines, got {layout_lines} lines"
+        );
+
+        let from = segment_position(&preview, &visual, 0, 0, 0);
+        let to = segment_position(&preview, &visual, 0, 0, rendered.len());
+        drag_select(&mut visual, from, to);
+        visual.dispatch_action(markdown::Copy);
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some(rendered.as_str()),
+            "expected wrapped multiline drag selection to copy the full paragraph"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_table_drag_selection_copies_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let markdown = "| Alpha | Beta |\n| --- | --- |\n| Gamma | Delta |\n";
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let (preview, mut visual) = build_preview_view(cx, markdown, language_registry).await;
+        visual.draw(
+            point(px(0.), px(0.)),
+            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
+            |_, _| preview.clone().into_any_element(),
+        );
+        visual.run_until_parked();
+
+        let cell = visual
+            .debug_bounds("markdown-table-first-cell")
+            .expect("expected the table's first cell to be rendered");
+        let y = cell.origin.y + cell.size.height / 2.;
+        let start = point(cell.origin.x + px(10.), y);
+        let end = point(cell.right() - px(4.), y);
+
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        visual.dispatch_action(markdown::Copy);
+
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert!(
+            clipboard.as_deref().unwrap_or("").contains("Alpha"),
+            "expected copied text to contain Alpha, got {clipboard:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_table_double_click_selects_word_and_copies(cx: &mut TestAppContext) {
+        init_test(cx);
+        let markdown = "| Alpha | Beta |\n| --- | --- |\n| Gamma | Delta |\n";
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let (preview, mut visual) = build_preview_view(cx, markdown, language_registry).await;
+        visual.draw(
+            point(px(0.), px(0.)),
+            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
+            |_, _| preview.clone().into_any_element(),
+        );
+        visual.run_until_parked();
+
+        let cell = visual
+            .debug_bounds("markdown-table-first-cell")
+            .expect("expected the table's first cell to be rendered");
+        let position = point(cell.origin.x + px(12.), cell.origin.y + cell.size.height / 2.);
+
+        visual.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        visual.dispatch_action(markdown::Copy);
+
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            clipboard.as_deref(),
+            Some("Alpha"),
+            "expected double click to select and copy the exact word Alpha"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_select_all_and_copy_includes_offscreen_blocks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let markdown = markdown_with_paragraphs(30);
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let (preview, mut visual) = build_preview_view(cx, &markdown, language_registry).await;
+        visual.draw(
+            point(px(0.), px(0.)),
+            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
+            |_, _| preview.clone().into_any_element(),
+        );
+        visual.run_until_parked();
+        focus_preview(&preview, &mut visual);
+
+        visual.dispatch_action(editor::actions::SelectAll);
+        visual.dispatch_action(markdown::Copy);
+
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        let clipboard = clipboard.unwrap_or_default();
+        let mut expected_parts = Vec::new();
+        for i in 0..30 {
+            expected_parts.push(format!("Heading {i}"));
+            expected_parts.push(format!("Paragraph {i} with enough text to render a block."));
+        }
+        let expected = expected_parts.join("\n\n");
+        assert_eq!(
+            clipboard, expected,
+            "expected SelectAll + Copy to include every block including off-screen ones"
         );
     }
 }

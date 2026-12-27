@@ -1036,6 +1036,8 @@
       "alt-down": "markdown::ScrollDownByItem",
       "cmd-up": "markdown::ScrollToTop",
       "cmd-down": "markdown::ScrollToBottom",
+      "cmd-c": "markdown::Copy",
+      "cmd-a": "editor::SelectAll",
     },
   },
   {
