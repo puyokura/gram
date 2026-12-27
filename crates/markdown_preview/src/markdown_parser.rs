@@ -5,7 +5,15 @@ use gpui::FontWeight;
 use language::LanguageRegistry;
 use markdown::parser::PARSE_OPTIONS;
 use pulldown_cmark::{Alignment, Event, Parser, Tag, TagEnd};
-use std::{mem, ops::Range, path::PathBuf, sync::Arc, vec};
+use std::{
+    future::Future,
+    mem,
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    vec,
+};
 
 pub async fn parse_markdown(
     markdown_input: &str,
@@ -21,6 +29,19 @@ pub async fn parse_markdown(
     let renderer = parser.parse_document().await;
     ParsedMarkdown {
         children: renderer.parsed,
+    }
+}
+
+/// Parses Markdown structure synchronously without waiting on a language registry.
+///
+/// Syntax highlighting is intentionally omitted; callers that need highlighted code blocks
+/// can run [`parse_markdown`] with a language registry afterward.
+pub fn parse_markdown_sync(markdown_input: &str, file_location_directory: Option<PathBuf>) -> ParsedMarkdown {
+    let mut future = std::pin::pin!(parse_markdown(markdown_input, file_location_directory, None));
+    let mut context = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(parsed) => parsed,
+        Poll::Pending => unreachable!("parse_markdown without a language registry never suspends"),
     }
 }
 
@@ -1471,6 +1492,84 @@ fn main() {
                 Some(vec![])
             )]
         );
+    }
+
+    #[gpui::test]
+    async fn test_parse_markdown_sync_matches_async_parse_without_language_registry() {
+        let input = "\
+# Title
+
+Paragraph with **bold** text and `inline code`.
+
+```rust
+fn main() {}
+```
+
+- item one
+- item two
+
+> quoted paragraph
+
+| A | B |
+| --- | --- |
+| 1 | 2 |
+";
+        let file_location = Some(PathBuf::from("/tmp/markdown-preview-test"));
+
+        let sync = parse_markdown_sync(input, file_location.clone());
+        let async_parsed = parse_markdown(input, file_location, None).await;
+
+        assert_eq!(sync, async_parsed);
+    }
+
+    #[gpui::test]
+    fn test_has_highlighted_code_blocks() {
+        let plain_code = parse_markdown_sync(
+            "\
+```
+plain
+```
+
+    indented
+",
+            None,
+        );
+        assert!(!plain_code.has_highlighted_code_blocks());
+
+        let top_level = parse_markdown_sync(
+            "\
+```rust
+fn main() {}
+```
+",
+            None,
+        );
+        assert!(top_level.has_highlighted_code_blocks());
+
+        let in_block_quote = parse_markdown_sync(
+            "\
+> ```rust
+> fn main() {}
+> ```
+",
+            None,
+        );
+        assert!(in_block_quote.has_highlighted_code_blocks());
+
+        let in_list_item = parse_markdown_sync(
+            "\
+- item
+
+  ```rust
+  fn main() {}
+  ```
+",
+            None,
+        );
+        assert!(in_list_item.has_highlighted_code_blocks());
+
+        let no_code = parse_markdown_sync("# Heading\n\nParagraph", None);
+        assert!(!no_code.has_highlighted_code_blocks());
     }
 
     fn rust_lang() -> Arc<Language> {

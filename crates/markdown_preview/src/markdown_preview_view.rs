@@ -25,7 +25,7 @@ use crate::markdown_renderer::{CheckboxClickedEvent, MermaidState};
 use crate::{
     OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollPageDown, ScrollPageUp,
     markdown_elements::ParsedMarkdown,
-    markdown_parser::parse_markdown,
+    markdown_parser::{parse_markdown, parse_markdown_sync},
     markdown_renderer::{RenderContext, render_markdown_block},
 };
 use crate::{ScrollDown, ScrollDownByItem, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
@@ -38,6 +38,7 @@ pub struct MarkdownPreviewView {
     active_editor: Option<EditorState>,
     focus_handle: FocusHandle,
     contents: Option<ParsedMarkdown>,
+    source_text: Option<String>,
     selected_block: usize,
     list_state: ListState,
     language_registry: Arc<LanguageRegistry>,
@@ -63,40 +64,47 @@ impl MarkdownPreviewView {
     pub fn register(workspace: &mut Workspace, _window: &mut Window, _cx: &mut Context<Workspace>) {
         workspace.register_action(move |workspace, _: &OpenPreview, window, cx| {
             if let Some(editor) = Self::resolve_active_item_as_markdown_editor(workspace, cx) {
-                let view = Self::create_markdown_view(workspace, editor.clone(), window, cx);
-                workspace.active_pane().update(cx, |pane, cx| {
-                    if let Some(existing_view_idx) = Self::find_existing_independent_preview_item_idx(pane, &editor, cx)
-                    {
+                let active_pane = workspace.active_pane().clone();
+                let existing_view_idx = {
+                    let pane = active_pane.read(cx);
+                    Self::find_existing_independent_preview_item_idx(pane, &editor, cx)
+                };
+                if let Some(existing_view_idx) = existing_view_idx {
+                    active_pane.update(cx, |pane, cx| {
                         pane.activate_item(existing_view_idx, true, true, window, cx);
-                    } else {
+                    });
+                } else {
+                    let view = Self::create_markdown_view(workspace, editor, window, cx);
+                    active_pane.update(cx, |pane, cx| {
                         pane.add_item(Box::new(view.clone()), true, true, None, window, cx)
-                    }
-                });
+                    });
+                }
                 cx.notify();
             }
         });
 
         workspace.register_action(move |workspace, _: &OpenPreviewToTheSide, window, cx| {
             if let Some(editor) = Self::resolve_active_item_as_markdown_editor(workspace, cx) {
-                let view = Self::create_markdown_view(workspace, editor.clone(), window, cx);
                 let pane = workspace
                     .find_pane_in_direction(workspace::SplitDirection::Right, cx)
                     .unwrap_or_else(|| {
-                        workspace.split_pane(
-                            workspace.active_pane().clone(),
-                            workspace::SplitDirection::Right,
-                            window,
-                            cx,
-                        )
+                        let active_pane = workspace.active_pane().clone();
+                        workspace.split_pane(active_pane, workspace::SplitDirection::Right, window, cx)
                     });
-                pane.update(cx, |pane, cx| {
-                    if let Some(existing_view_idx) = Self::find_existing_independent_preview_item_idx(pane, &editor, cx)
-                    {
+                let existing_view_idx = {
+                    let pane = pane.read(cx);
+                    Self::find_existing_independent_preview_item_idx(pane, &editor, cx)
+                };
+                if let Some(existing_view_idx) = existing_view_idx {
+                    pane.update(cx, |pane, cx| {
                         pane.activate_item(existing_view_idx, true, true, window, cx);
-                    } else {
+                    });
+                } else {
+                    let view = Self::create_markdown_view(workspace, editor.clone(), window, cx);
+                    pane.update(cx, |pane, cx| {
                         pane.add_item(Box::new(view.clone()), false, false, None, window, cx)
-                    }
-                });
+                    });
+                }
                 editor.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
@@ -207,6 +215,7 @@ impl MarkdownPreviewView {
                 focus_handle: cx.focus_handle(),
                 workspace: workspace.clone(),
                 contents: None,
+                source_text: None,
                 list_state,
                 language_registry,
                 mermaid_state: Default::default(),
@@ -289,11 +298,31 @@ impl MarkdownPreviewView {
         });
 
         self.active_editor = Some(EditorState {
-            editor,
+            editor: editor.clone(),
             _subscription: subscription,
         });
 
-        self.parse_markdown_from_active_editor(false, window, cx);
+        self.parsing_markdown_task = None;
+
+        let (source_text, file_location) = {
+            let editor = editor.read(cx);
+            let source_text = editor.buffer().read(cx).snapshot(cx).text();
+            let file_location = Self::get_folder_for_active_editor(editor, cx);
+            (source_text, file_location)
+        };
+        let initial_contents = parse_markdown_sync(&source_text, file_location);
+        let needs_highlighting = initial_contents.has_highlighted_code_blocks();
+        let markdown_blocks_count = initial_contents.children.len();
+        self.mermaid_state.update(&initial_contents, cx);
+        self.contents = Some(initial_contents);
+        self.source_text = Some(source_text);
+        let old_count = self.list_state.item_count();
+        self.list_state.splice(0..old_count, markdown_blocks_count);
+
+        if needs_highlighting {
+            self.parse_markdown_from_active_editor(false, window, cx);
+        }
+        cx.notify();
     }
 
     fn parse_markdown_from_active_editor(
@@ -334,6 +363,7 @@ impl MarkdownPreviewView {
                 (contents, file_location)
             })?;
 
+            let source_text = contents.clone();
             let parsing_task =
                 cx.background_spawn(
                     async move { parse_markdown(&contents, file_location, Some(language_registry)).await },
@@ -343,10 +373,22 @@ impl MarkdownPreviewView {
             view.update(cx, move |view, cx| {
                 view.mermaid_state.update(&contents, cx);
                 let markdown_blocks_count = contents.children.len();
-                view.contents = Some(contents);
+                let is_same_source = view.source_text.as_deref() == Some(source_text.as_str());
+                let old_count = view.list_state.item_count();
                 let scroll_top = view.list_state.logical_scroll_top();
-                view.list_state.reset(markdown_blocks_count);
-                view.list_state.scroll_to(scroll_top);
+                view.contents = Some(contents);
+                view.source_text = Some(source_text);
+                if is_same_source {
+                    // Highlight-only refresh for the exact same document snapshot.
+                } else if old_count == 0 {
+                    view.list_state.splice(0..0, markdown_blocks_count);
+                } else if old_count == markdown_blocks_count {
+                    view.list_state.splice(0..old_count, markdown_blocks_count);
+                    view.list_state.scroll_to(scroll_top);
+                } else {
+                    view.list_state.reset(markdown_blocks_count);
+                    view.list_state.scroll_to(scroll_top);
+                }
                 view.parsing_markdown_task = None;
                 cx.notify();
             })
@@ -1039,6 +1081,214 @@ mod tests {
         assert!(
             first_cell_after_horizontal.origin.x < first_cell_before.origin.x,
             "expected horizontal wheel over the table to scroll it horizontally, before={first_cell_before:?}, after={first_cell_after_horizontal:?}"
+        );
+    }
+
+    fn markdown_language() -> Arc<language::Language> {
+        Arc::new(language::Language::new(
+            language::LanguageConfig {
+                name: "Markdown".into(),
+                ..Default::default()
+            },
+            None,
+        ))
+    }
+
+    fn rust_language() -> Arc<language::Language> {
+        Arc::new(language::Language::new(
+            language::LanguageConfig {
+                name: "Rust".into(),
+                matcher: language::LanguageMatcher {
+                    path_suffixes: vec!["rs".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        ))
+    }
+
+    fn markdown_with_paragraphs(count: usize) -> String {
+        let mut markdown = String::new();
+        for i in 0..count {
+            markdown.push_str(&format!(
+                "# Heading {i}\n\nParagraph {i} with enough text to render a block.\n\n"
+            ));
+        }
+        markdown
+    }
+
+    fn has_code_block_highlights(parsed: &ParsedMarkdown) -> bool {
+        parsed.children.iter().any(|element| {
+            matches!(
+                element,
+                ParsedMarkdownElement::CodeBlock(code_block) if code_block.highlights.is_some()
+            )
+        })
+    }
+
+    struct PreviewHost {
+        preview: Entity<MarkdownPreviewView>,
+    }
+
+    impl Render for PreviewHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.preview.clone().into_any_element()
+        }
+    }
+
+    async fn build_preview_view(
+        cx: &mut TestAppContext,
+        markdown: &str,
+        language_registry: Arc<LanguageRegistry>,
+    ) -> (Entity<MarkdownPreviewView>, VisualTestContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, [], cx).await;
+        let window = cx.add_window(|window, cx| Workspace::test_new(project, window, cx));
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        let workspace = window.root(&mut visual).unwrap();
+        let buffer = visual.update(|_, cx| {
+            cx.new(|cx| language::Buffer::local(markdown.to_string(), cx).with_language(markdown_language(), cx))
+        });
+        let editor = window.build_entity(&mut visual, |window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let preview = workspace.update_in(&mut visual, |workspace, window, cx| {
+            MarkdownPreviewView::new(
+                MarkdownPreviewMode::Default,
+                editor.clone(),
+                workspace.weak_handle(),
+                language_registry,
+                window,
+                cx,
+            )
+        });
+        visual.update(|window, cx| {
+            window.replace_root(cx, |_, _| PreviewHost {
+                preview: preview.clone(),
+            });
+        });
+        (preview, visual)
+    }
+
+    #[gpui::test]
+    async fn test_sync_initial_preview_populates_list_and_scrolls_on_frame_zero(cx: &mut TestAppContext) {
+        init_test(cx);
+        let markdown = markdown_with_paragraphs(30);
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        let (preview, mut visual) = build_preview_view(cx, &markdown, language_registry).await;
+
+        let (has_contents, item_count, has_parsing_task) = preview.read_with(&visual, |view, _| {
+            (
+                view.contents.is_some(),
+                view.list_state.item_count(),
+                view.parsing_markdown_task.is_some(),
+            )
+        });
+        assert!(has_contents, "expected contents to be populated synchronously");
+        assert!(
+            item_count > 0,
+            "expected list items to be populated synchronously, got {item_count}"
+        );
+        assert!(
+            !has_parsing_task,
+            "expected plain markdown not to spawn a background parse task"
+        );
+
+        visual.draw(
+            point(px(0.), px(0.)),
+            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
+            |_, _| preview.clone().into_any_element(),
+        );
+
+        let (initial_offset, max_offset) = preview.read_with(&visual, |view, _| {
+            (
+                view.list_state.logical_scroll_top(),
+                view.list_state.max_offset_for_scrollbar(),
+            )
+        });
+        assert!(
+            max_offset.height > px(0.),
+            "expected scrollable content on frame 0, got max offset {max_offset:?}"
+        );
+        assert_eq!(initial_offset.item_ix, 0);
+        assert_eq!(initial_offset.offset_in_item, px(0.));
+
+        let position = point(px(100.), px(100.));
+        visual.simulate_mouse_move(position, None, Modifiers::default());
+        visual.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+
+        let offset = preview.read_with(&visual, |view, _| view.list_state.logical_scroll_top());
+        assert!(
+            offset.item_ix > 0 || offset.offset_in_item > px(0.),
+            "expected an immediate frame-0 wheel event to scroll the preview, got {offset:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_highlight_only_update_does_not_drop_scroll_wheel_event(cx: &mut TestAppContext) {
+        init_test(cx);
+        let mut markdown = markdown_with_paragraphs(30);
+        markdown.push_str("```rust\nfn main() {}\n```\n");
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        language_registry.add(rust_language());
+        let (preview, mut visual) = build_preview_view(cx, &markdown, language_registry).await;
+
+        let (has_contents, has_parsing_task, initial_highlights) = preview.read_with(&visual, |view, _| {
+            (
+                view.contents.is_some(),
+                view.parsing_markdown_task.is_some(),
+                view.contents.as_ref().is_some_and(has_code_block_highlights),
+            )
+        });
+        assert!(has_contents, "expected contents to be populated synchronously");
+        assert!(
+            has_parsing_task,
+            "expected a background parse task for highlighted code blocks"
+        );
+        assert!(
+            !initial_highlights,
+            "expected initial sync contents to omit syntax highlights"
+        );
+
+        visual.draw(
+            point(px(0.), px(0.)),
+            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
+            |_, _| preview.clone().into_any_element(),
+        );
+
+        let position = point(px(100.), px(100.));
+        // Moving the mouse runs the pending background executor, completing the
+        // highlight-only refresh before the next paint.
+        visual.simulate_mouse_move(position, None, Modifiers::default());
+
+        let (has_parsing_task, highlighted, offset_before) = preview.read_with(&visual, |view, _| {
+            (
+                view.parsing_markdown_task.is_some(),
+                view.contents.as_ref().is_some_and(has_code_block_highlights),
+                view.list_state.logical_scroll_top(),
+            )
+        });
+        assert!(!has_parsing_task, "expected the background highlight parse to finish");
+        assert!(
+            highlighted,
+            "expected the highlight-only update to replace the contents"
+        );
+        assert_eq!(offset_before.item_ix, 0);
+        assert_eq!(offset_before.offset_in_item, px(0.));
+
+        visual.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+
+        let offset_after = preview.read_with(&visual, |view, _| view.list_state.logical_scroll_top());
+        assert!(
+            offset_after.item_ix > 0 || offset_after.offset_in_item > px(0.),
+            "expected a highlight-only refresh not to drop the next wheel event before paint, got {offset_after:?}"
         );
     }
 }

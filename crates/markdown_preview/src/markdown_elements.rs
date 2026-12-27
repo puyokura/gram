@@ -39,6 +39,15 @@ impl ParsedMarkdownElement {
     pub fn is_list_item(&self) -> bool {
         matches!(self, Self::ListItem(_))
     }
+
+    fn has_highlighted_code_blocks(&self) -> bool {
+        match self {
+            Self::CodeBlock(code_block) => code_block.language.is_some(),
+            Self::BlockQuote(block_quote) => block_quote.children.iter().any(Self::has_highlighted_code_blocks),
+            Self::ListItem(list_item) => list_item.content.iter().any(Self::has_highlighted_code_blocks),
+            _ => false,
+        }
+    }
 }
 
 pub type MarkdownParagraph = Vec<MarkdownParagraphChunk>;
@@ -54,6 +63,14 @@ pub enum MarkdownParagraphChunk {
 #[cfg_attr(test, derive(PartialEq))]
 pub struct ParsedMarkdown {
     pub children: Vec<ParsedMarkdownElement>,
+}
+
+impl ParsedMarkdown {
+    pub fn has_highlighted_code_blocks(&self) -> bool {
+        self.children
+            .iter()
+            .any(ParsedMarkdownElement::has_highlighted_code_blocks)
+    }
 }
 
 #[derive(Debug)]
