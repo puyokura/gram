@@ -16288,6 +16288,39 @@ async fn test_toggle_block_comment(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_toggle_block_comment_after_multibyte_char(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let html_language = Arc::new(Language::new(
+        LanguageConfig {
+            name: "HTML".into(),
+            block_comment: Some(BlockCommentConfig {
+                start: "<!-- ".into(),
+                prefix: "".into(),
+                end: " -->".into(),
+                tab_size: 0,
+            }),
+            ..Default::default()
+        },
+        Some(tree_sitter_html::LANGUAGE.into()),
+    ));
+    cx.language_registry().add(html_language.clone());
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(html_language), cx);
+    });
+
+    // The comment suffix directly follows a three-byte character, so the
+    // column one byte before the suffix is inside of that character.
+    cx.set_state("<!-- Event Delegations => 事件委托 -->ˇ\n");
+    cx.update_editor(|editor, window, cx| editor.toggle_comments(&ToggleComments::default(), window, cx));
+    cx.assert_editor_state("Event Delegations => 事件委托ˇ\n");
+    cx.update_editor(|editor, window, cx| editor.toggle_comments(&ToggleComments::default(), window, cx));
+    cx.assert_editor_state("<!-- Event Delegations => 事件委托ˇ -->\n");
+}
+
+#[gpui::test]
 fn test_editing_disjoint_excerpts(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
