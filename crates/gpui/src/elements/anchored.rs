@@ -271,11 +271,53 @@ impl AnchoredPositionMode {
                 (anchor_position, bounds)
             }
             AnchoredPositionMode::Local => {
-                let anchor_position = anchor_position.unwrap_or_default();
-                let bounds =
-                    Bounds::from_corner_and_size(anchor_corner, bounds.origin + anchor_position + offset, size);
+                let anchor_position = bounds.origin + anchor_position.unwrap_or_default();
+                let bounds = Bounds::from_corner_and_size(anchor_corner, anchor_position + offset, size);
                 (anchor_position, bounds)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Context, IntoElement, Render, Styled as _, TestAppContext, deferred, div,
+        elements::div::InteractiveElement as _,
+    };
+
+    struct LocalTestView {
+        parent_origin: Point<Pixels>,
+    }
+
+    impl Render for LocalTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(self.parent_origin.x)
+                    .top(self.parent_origin.y)
+                    .child(deferred(
+                        anchored()
+                            .position_mode(AnchoredPositionMode::Local)
+                            .position(point(px(20.), px(20.)))
+                            .anchor(Corner::TopRight)
+                            .child(div().debug_selector(|| "MENU".into()).w(px(200.)).h(px(100.))),
+                    )),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_anchored_local_position_switches_anchor_in_place(cx: &mut TestAppContext) {
+        for (parent_origin, expected_origin) in [
+            (point(px(500.), px(100.)), point(px(320.), px(120.))),
+            (point(px(100.), px(100.)), point(px(120.), px(120.))),
+        ] {
+            let (_view, cx) = cx.add_window_view(|_, _| LocalTestView { parent_origin });
+            let menu_bounds = cx.debug_bounds("MENU").expect("MENU debug bounds not found");
+            assert_eq!(menu_bounds.origin, expected_origin, "parent_origin: {parent_origin:?}");
         }
     }
 }
