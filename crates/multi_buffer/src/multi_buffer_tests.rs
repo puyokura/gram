@@ -1174,8 +1174,8 @@ fn test_resolving_anchors_after_replacing_their_excerpts(cx: &mut App) {
     assert_ne!(excerpt_id_5, excerpt_id_3);
 
     // Resolve some anchors from the previous snapshot in the new snapshot.
-    // The third anchor can't be resolved, since its excerpt has been removed,
-    // so it resolves to the same position as its predecessor.
+    // The third anchor's excerpt was removed, so it resolves to the start of
+    // the next excerpt by locator order: the newly inserted excerpt at 5.
     let anchors = [
         snapshot_2.anchor_before(MultiBufferOffset(0)),
         snapshot_2.anchor_after(MultiBufferOffset(2)),
@@ -1187,7 +1187,7 @@ fn test_resolving_anchors_after_replacing_their_excerpts(cx: &mut App) {
         &[
             MultiBufferOffset(0),
             MultiBufferOffset(2),
-            MultiBufferOffset(9),
+            MultiBufferOffset(5),
             MultiBufferOffset(13)
         ]
     );
