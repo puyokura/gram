@@ -187,10 +187,10 @@ impl DiagnosticBlock {
             .child(
                 MarkdownElement::new(self.markdown.clone(), MarkdownStyle::diagnostics(bcx.window, cx))
                     .code_block_renderer(markdown::CodeBlockRenderer::Default {
-                        copy_button: false,
-                        copy_button_on_hover: false,
-                        border: false,
-                    })
+    copy_button_visibility: markdown::CopyButtonVisibility::Hidden,
+    wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+    border: false,
+})
                     .on_url_click({
                         move |link, window, cx| {
                             editor

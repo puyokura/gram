@@ -405,6 +405,8 @@ pretty_assertions = { version = "1.4.1", features = ["std", "unstable"] }
 proc-macro2 = "1.0.107"
 profiling = "1.0.18"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+html5ever = "0.39"
+markup5ever_rcdom = "0.39"
 quote = "1.0.47"
 rand = "0.10.4"
 raw-window-handle = "0.6.2"

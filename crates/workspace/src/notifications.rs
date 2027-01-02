@@ -336,10 +336,10 @@ impl Render for LanguageServerPrompt {
                         MarkdownElement::new(self.markdown.clone(), markdown_style(window, cx))
                             .text_size(TextSize::Small.rems(cx))
                             .code_block_renderer(markdown::CodeBlockRenderer::Default {
-                                copy_button: false,
-                                copy_button_on_hover: false,
-                                border: false,
-                            })
+    copy_button_visibility: markdown::CopyButtonVisibility::Hidden,
+    wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+    border: false,
+})
                             .on_url_click(|link, _, cx| cx.open_url(&link)),
                     )
                     .children(request.actions.iter().enumerate().map(|(ix, action)| {

@@ -724,10 +724,10 @@ impl InfoPopover {
                         .child(
                             MarkdownElement::new(markdown, MarkdownStyle::hover(window, cx))
                                 .code_block_renderer(markdown::CodeBlockRenderer::Default {
-                                    copy_button: false,
-                                    copy_button_on_hover: false,
-                                    border: false,
-                                })
+    copy_button_visibility: markdown::CopyButtonVisibility::Hidden,
+    wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+    border: false,
+})
                                 .on_url_click(open_markdown_url)
                                 .p_2(),
                         ),
@@ -801,10 +801,10 @@ impl DiagnosticPopover {
                             .child(
                                 MarkdownElement::new(self.markdown.clone(), MarkdownStyle::diagnostics(window, cx))
                                     .code_block_renderer(markdown::CodeBlockRenderer::Default {
-                                        copy_button: false,
-                                        copy_button_on_hover: false,
-                                        border: false,
-                                    })
+    copy_button_visibility: markdown::CopyButtonVisibility::Hidden,
+    wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+    border: false,
+})
                                     .on_url_click(move |link, window, cx| {
                                         if let Some(renderer) = GlobalDiagnosticRenderer::global(cx) {
                                             this.update(cx, |this, cx| {
