@@ -1,101 +1,133 @@
-use std::cell::RefCell;
+use std::any::TypeId;
+use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{ops::Range, path::PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use app_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize};
 use editor::scroll::Autoscroll;
-use editor::{Editor, EditorEvent, MultiBufferOffset, SelectionEffects};
+use editor::{Editor, EditorEvent, EditorSettings, MAX_TAB_TITLE_LEN, MultiBufferOffset, SelectionEffects};
 use gpui::{
-    App, BorderStyle, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Edges,
-    Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, IsZero, LayoutId, List, ListOffset, ListPrepaintState,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    RetainAllImageCache, Styled, Subscription, Task, WeakEntity, Window, list, point, px, quad,
+    Action, AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Render, Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri,
+    Subscription, Task, WeakEntity, Window, canvas, point, px,
 };
-use language::LanguageRegistry;
-use settings::Settings;
-use theme::{ActiveTheme, ThemeSettings};
-use ui::{WithScrollbar, prelude::*};
-use workspace::item::{Item, ItemHandle};
-use workspace::{Pane, Workspace};
+use language::{Buffer, LanguageRegistry};
+use markdown::{
+    CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle,
+    filter_non_rendered_matches,
+};
+use project::search::SearchQuery;
+use project::{Project, ProjectPath};
+use settings::{Settings, update_settings_file};
+use theme::{SystemAppearance, Theme, ThemeRegistry, ThemeSettings};
+use ui::utils::WithRemSize;
+use ui::{ContextMenu, LinkPreview, Scrollbars, WithScrollbar, prelude::*, right_click_menu};
+use util::{
+    ResultExt,
+    paths::{PathStyle, PathWithPosition},
+    rel_path::RelPath,
+};
+use workspace::item::{Item, ItemBufferKind, ItemHandle, SaveOptions, SerializableItem, TabContentParams};
+use workspace::notifications::NotifyTaskExt;
+use workspace::searchable::{Direction, SearchEvent, SearchOptions, SearchableItem, SearchableItemHandle};
+use workspace::{ItemId, ItemNavHistory, Pane, SaveIntent, Workspace, WorkspaceId, delete_unloaded_items};
 
-use crate::markdown_elements::{
-    MarkdownParagraphChunk, ParsedMarkdownElement, ParsedMarkdownHeading, ParsedMarkdownText,
-};
-use crate::markdown_renderer::{CheckboxClickedEvent, MermaidState};
+use crate::markdown_preview_settings::MarkdownPreviewSettings;
 use crate::{
-    OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollPageDown, ScrollPageUp,
-    markdown_elements::ParsedMarkdown,
-    markdown_parser::{parse_markdown, parse_markdown_sync},
-    markdown_renderer::{RenderContext, RenderedTextSegment, extract_block_text_segments, render_markdown_block},
+    CloseAndReturnToEditor, OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollDown, ScrollDownByItem,
 };
-use crate::{ScrollDown, ScrollDownByItem, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
+use crate::{ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
 
 const REPARSE_DEBOUNCE: Duration = Duration::from_millis(200);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct SelectionPoint {
-    block_ix: usize,
-    segment_ix: usize,
-    byte_offset: usize,
+/// プレビュー本文の最小幅。
+pub const MIN_PREVIEW_CONTENT_WIDTH: Pixels = px(360.0);
+/// ペイン幅からこのマージン以内まで広げた場合は全幅へスナップする。
+pub const FULL_WIDTH_SNAP_MARGIN: Pixels = px(24.0);
+/// 左右エッジのリサイズハンドル幅。
+pub const RESIZE_HANDLE_WIDTH: Pixels = px(10.0);
+/// 右端の縦スクロールバー領域として確保する幅。リサイズハンドルと重ならないようにする。
+pub const SCROLLBAR_RESERVE_WIDTH: Pixels = px(16.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Left,
+    Right,
 }
 
-impl SelectionPoint {
-    const START: Self = Self {
-        block_ix: 0,
-        segment_ix: 0,
-        byte_offset: 0,
-    };
+/// 縦スクロールバー領域を除いたコンテンツ領域の中心 X と有効幅を返す。
+pub fn content_viewport_metrics(pane_bounds: Bounds<Pixels>) -> (Pixels, Pixels) {
+    let inner_width = (pane_bounds.size.width - SCROLLBAR_RESERVE_WIDTH).max(px(0.0));
+    let center_x = pane_bounds.origin.x + inner_width / 2.0;
+    (center_x, inner_width)
+}
 
-    fn key(self) -> (usize, usize) {
-        (self.block_ix, self.segment_ix)
+/// ポインタ位置から中央寄せコンテンツの幅を計算する。
+pub fn preview_width_from_pointer(pointer_x: Pixels, pane_center_x: Pixels, pane_inner_width: Pixels) -> Pixels {
+    let width = (pointer_x - pane_center_x).abs() * 2.0;
+    clamp_preview_content_width(width, pane_inner_width)
+}
+
+/// 最小幅とペイン幅の間へクランプする。ペインが最小幅未満ならペイン幅を優先する。
+pub fn clamp_preview_content_width(width: Pixels, pane_inner_width: Pixels) -> Pixels {
+    let pane_inner_width = pane_inner_width.max(px(0.0));
+    let min_width = MIN_PREVIEW_CONTENT_WIDTH.min(pane_inner_width);
+    width.max(min_width).min(pane_inner_width)
+}
+
+/// ペイン幅いっぱい近くまで広げた場合は `None`（全幅）へスナップする。
+pub fn snap_preview_width_to_full(width: Pixels, pane_inner_width: Pixels) -> Option<Pixels> {
+    if width >= pane_inner_width - FULL_WIDTH_SNAP_MARGIN {
+        None
+    } else {
+        Some(width)
     }
 }
 
-#[derive(Default)]
-struct PreviewSelection {
-    anchor: Option<SelectionPoint>,
-    head: Option<SelectionPoint>,
-    dragging: bool,
-}
-
-impl PreviewSelection {
-    fn clear(&mut self) {
-        self.anchor = None;
-        self.head = None;
-        self.dragging = false;
-    }
-
-    fn ordered(&self) -> Option<(SelectionPoint, SelectionPoint)> {
-        let anchor = self.anchor?;
-        let head = self.head?;
-        if anchor <= head {
-            Some((anchor, head))
-        } else {
-            Some((head, anchor))
-        }
+fn reset_persisted_font_size(settings: &mut settings::SettingsContent) {
+    if let Some(markdown_preview) = settings.markdown_preview.as_mut() {
+        markdown_preview.font_size = None;
     }
 }
 
 pub struct MarkdownPreviewView {
     workspace: WeakEntity<Workspace>,
-    image_cache: Entity<RetainAllImageCache>,
+    self_handle: WeakEntity<Self>,
     active_editor: Option<EditorState>,
     focus_handle: FocusHandle,
-    contents: Option<ParsedMarkdown>,
-    source_text: Option<String>,
-    selected_block: usize,
-    list_state: ListState,
-    language_registry: Arc<LanguageRegistry>,
-    mermaid_state: MermaidState,
-    parsing_markdown_task: Option<Task<Result<()>>>,
+    markdown: Entity<Markdown>,
+    _markdown_subscription: Subscription,
+    active_source_index: Option<usize>,
+    scroll_handle: ScrollHandle,
+    image_cache: Entity<RetainAllImageCache>,
+    base_directory: Option<PathBuf>,
+    pending_update_task: Option<Task<Result<()>>>,
+    // The old document stays visible until its replacement finishes parsing.
+    source_revision: usize,
+    submitted_source_revision: usize,
+    rendered_source_revision: usize,
+    hovered_url: Option<SharedString>,
     mode: MarkdownPreviewMode,
-    selection: Rc<RefCell<PreviewSelection>>,
-    rendered_texts: Rc<RefCell<Vec<RenderedTextSegment>>>,
+    /// Search results depend on the parsed markdown, which lags behind the source while a
+    /// background parse is in flight. Tracked so matches can be invalidated once it lands.
+    markdown_parse_pending: bool,
+    nav_history: Option<ItemNavHistory>,
+    /// Last laid-out bounds of the preview viewport, used for resize calculations.
+    pane_bounds: Option<Bounds<Pixels>>,
+    /// True while the user is dragging a resize handle.
+    is_resizing: bool,
+    /// True once pointer movement occurs during an active resize gesture.
+    resize_has_dragged: bool,
+    /// Temporary content width during a drag. `None` while resizing means full width.
+    drag_width: Option<Pixels>,
+    /// Edge currently hovered or being dragged, for showing the indicator line.
+    hovered_resize_edge: Option<ResizeEdge>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,58 +138,123 @@ pub enum MarkdownPreviewMode {
     Follow,
 }
 
+impl MarkdownPreviewMode {
+    fn to_db(self) -> i64 {
+        match self {
+            Self::Default => 0,
+            Self::Follow => 1,
+        }
+    }
+
+    fn from_db(value: i64) -> Self {
+        match value {
+            1 => Self::Follow,
+            _ => Self::Default,
+        }
+    }
+}
+
 struct EditorState {
     editor: Entity<Editor>,
     _subscription: Subscription,
 }
 
+#[derive(Default)]
+struct SuppressedAutoPreviews(HashSet<EntityId>);
+
+impl Global for SuppressedAutoPreviews {}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MarkdownPreviewEvent {
+    SourceEditorChanged,
+    SourceFileHandleChanged,
+}
+
+enum PreviewLinkTarget {
+    Heading(SharedString),
+    Position { row: u32, column: u32 },
+}
+
+fn pane_for_item_id(workspace: &Workspace, item_id: EntityId, cx: &App) -> Option<Entity<Pane>> {
+    workspace.panes().iter().find_map(|pane| {
+        pane.read(cx)
+            .items()
+            .any(|item| item.item_id() == item_id)
+            .then(|| pane.clone())
+    })
+}
+
+fn item_for_action(workspace: &Workspace, window: &Window, cx: &App) -> Option<Box<dyn ItemHandle>> {
+    workspace
+        .focused_pane(window, cx)
+        .read(cx)
+        .active_item()
+        .or_else(|| workspace.active_item(cx))
+}
+
 impl MarkdownPreviewView {
-    pub fn register(workspace: &mut Workspace, _window: &mut Window, _cx: &mut Context<Workspace>) {
-        workspace.register_action(move |workspace, _: &OpenPreview, window, cx| {
-            if let Some(editor) = Self::resolve_active_item_as_markdown_editor(workspace, cx) {
-                let active_pane = workspace.active_pane().clone();
-                let existing_view_idx = {
-                    let pane = active_pane.read(cx);
-                    Self::find_existing_independent_preview_item_idx(pane, &editor, cx)
+    pub fn register(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        cx.default_global::<SuppressedAutoPreviews>();
+        let workspace_entity = cx.entity();
+        cx.subscribe_in(
+            &workspace_entity,
+            window,
+            |workspace, _, event: &workspace::Event, window, cx| {
+                let workspace::Event::ItemAdded { item } = event else {
+                    return;
                 };
-                if let Some(existing_view_idx) = existing_view_idx {
-                    active_pane.update(cx, |pane, cx| {
-                        pane.activate_item(existing_view_idx, true, true, window, cx);
-                    });
-                } else {
-                    let view = Self::create_markdown_view(workspace, editor, window, cx);
-                    active_pane.update(cx, |pane, cx| {
-                        pane.add_item(Box::new(view.clone()), true, true, None, window, cx)
-                    });
+                if cx.global_mut::<SuppressedAutoPreviews>().0.contains(&item.item_id()) {
+                    return;
                 }
-                cx.notify();
+                if !MarkdownPreviewSettings::get_global(cx).open_markdown_files_in_preview {
+                    return;
+                }
+                let Some(editor) = item.downcast::<Editor>() else {
+                    return;
+                };
+                if !Self::is_markdown_editor(workspace, &editor, cx) {
+                    return;
+                }
+                let Some(pane) = pane_for_item_id(workspace, item.item_id(), cx) else {
+                    return;
+                };
+                let replaces_editor = !item.is_dirty(cx);
+                let replaces_temporary_editor = replaces_editor && pane.read(cx).is_active_preview_item(item.item_id());
+                let activate = workspace.active_pane() == &pane
+                    && pane
+                        .read(cx)
+                        .active_item()
+                        .is_some_and(|active_item| active_item.item_id() == item.item_id());
+                let focus = editor.focus_handle(cx).contains_focused(window, cx);
+                let preview =
+                    Self::activate_or_add_preview(workspace, editor, pane.clone(), activate, focus, window, cx);
+                if !replaces_editor {
+                    return;
+                }
+                pane.update(cx, |pane, cx| {
+                    if replaces_temporary_editor {
+                        pane.replace_preview_item_id(preview.entity_id(), window, cx);
+                    } else {
+                        pane.remove_item(item.item_id(), false, false, window, cx);
+                    }
+                });
+            },
+        )
+        .detach();
+
+        workspace.register_action(move |workspace, _: &OpenPreview, window, cx| {
+            if let Some(item) = item_for_action(workspace, window, cx)
+                && let Some(editor) = item.act_as::<Editor>(cx)
+                && Self::is_markdown_file(&editor, cx)
+                && let Some(pane) = pane_for_item_id(workspace, item.item_id(), cx)
+            {
+                Self::open_preview_in_pane(workspace, editor, pane, window, cx);
             }
         });
 
         workspace.register_action(move |workspace, _: &OpenPreviewToTheSide, window, cx| {
             if let Some(editor) = Self::resolve_active_item_as_markdown_editor(workspace, cx) {
-                let pane = workspace
-                    .find_pane_in_direction(workspace::SplitDirection::Right, cx)
-                    .unwrap_or_else(|| {
-                        let active_pane = workspace.active_pane().clone();
-                        workspace.split_pane(active_pane, workspace::SplitDirection::Right, window, cx)
-                    });
-                let existing_view_idx = {
-                    let pane = pane.read(cx);
-                    Self::find_existing_independent_preview_item_idx(pane, &editor, cx)
-                };
-                if let Some(existing_view_idx) = existing_view_idx {
-                    pane.update(cx, |pane, cx| {
-                        pane.activate_item(existing_view_idx, true, true, window, cx);
-                    });
-                } else {
-                    let view = Self::create_markdown_view(workspace, editor.clone(), window, cx);
-                    pane.update(cx, |pane, cx| {
-                        pane.add_item(Box::new(view.clone()), false, false, None, window, cx)
-                    });
-                }
-                editor.focus_handle(cx).focus(window, cx);
-                cx.notify();
+                Self::open_preview_to_the_side_of_pane(workspace, editor, window, cx);
             }
         });
 
@@ -187,18 +284,80 @@ impl MarkdownPreviewView {
         });
     }
 
-    fn find_existing_independent_preview_item_idx(pane: &Pane, editor: &Entity<Editor>, cx: &App) -> Option<usize> {
-        pane.items_of_type::<MarkdownPreviewView>()
-            .find(|view| {
-                let view_read = view.read(cx);
-                // Only look for independent (Default mode) previews, not Follow previews
-                view_read.mode == MarkdownPreviewMode::Default
-                    && view_read
-                        .active_editor
-                        .as_ref()
-                        .is_some_and(|active_editor| active_editor.editor == *editor)
-            })
-            .and_then(|view| pane.index_for_item(&view))
+    pub fn open_preview_in_pane(
+        workspace: &mut Workspace,
+        editor: Entity<Editor>,
+        pane: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        Self::activate_or_add_preview(workspace, editor, pane, true, true, window, cx);
+    }
+
+    pub fn open_preview_to_the_side_of_pane(
+        workspace: &mut Workspace,
+        editor: Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let target_pane = workspace
+            .find_pane_in_direction(workspace::SplitDirection::Right, cx)
+            .unwrap_or_else(|| {
+                let active_pane = workspace.active_pane().clone();
+                workspace.split_pane(active_pane, workspace::SplitDirection::Right, window, cx)
+            });
+        Self::activate_or_add_preview(workspace, editor.clone(), target_pane, false, false, window, cx);
+        editor.focus_handle(cx).focus(window, cx);
+    }
+
+    fn activate_or_add_preview(
+        workspace: &mut Workspace,
+        editor: Entity<Editor>,
+        pane: Entity<Pane>,
+        activate: bool,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<MarkdownPreviewView> {
+        let existing_view = Self::find_existing_independent_preview_item_idx(pane.read(cx), &editor, cx);
+        let view = if let Some((existing_view, existing_view_idx)) = existing_view {
+            pane.update(cx, |pane, cx| {
+                pane.activate_item(existing_view_idx, activate, focus, window, cx);
+            });
+            existing_view
+        } else {
+            let view = Self::create_markdown_view(workspace, editor, window, cx);
+            pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(view.clone()), activate, focus, None, window, cx)
+            });
+            view
+        };
+        cx.notify();
+        view
+    }
+
+    fn find_existing_independent_preview_item_idx(
+        pane: &Pane,
+        editor: &Entity<Editor>,
+        cx: &App,
+    ) -> Option<(Entity<MarkdownPreviewView>, usize)> {
+        let target_buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+        let view = pane.items_of_type::<MarkdownPreviewView>().find(|view| {
+            // Only look for independent (Default mode) previews, not Follow previews.
+            // Match by buffer entity rather than editor entity so the lookup survives
+            // workspace restoration, where the preview's bound editor may differ from
+            // the editor the user is currently invoking the action on even though both
+            // wrap the same source buffer.
+            view.read(cx).mode == MarkdownPreviewMode::Default && view.read(cx).is_previewing(&target_buffer, cx)
+        })?;
+        let index = pane.index_for_item(&view)?;
+        Some((view, index))
+    }
+
+    fn is_previewing(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        self.active_editor
+            .as_ref()
+            .is_some_and(|state| state.editor.read(cx).buffer().read(cx).as_singleton().as_ref() == Some(buffer))
     }
 
     pub fn resolve_active_item_as_markdown_editor(
@@ -213,7 +372,7 @@ impl MarkdownPreviewView {
         None
     }
 
-    fn create_markdown_view(
+    pub fn create_markdown_view(
         workspace: &mut Workspace,
         editor: Entity<Editor>,
         window: &mut Window,
@@ -255,39 +414,86 @@ impl MarkdownPreviewView {
         workspace: WeakEntity<Workspace>,
         language_registry: Arc<LanguageRegistry>,
         window: &mut Window,
-        cx: &mut Context<Workspace>,
+        cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
-            let list_state = ListState::new(0, gpui::ListAlignment::Top, px(1000.));
-
+            let markdown = cx.new(|cx| {
+                Markdown::new_with_options(
+                    SharedString::default(),
+                    Some(language_registry),
+                    None,
+                    MarkdownOptions {
+                        parse_html: true,
+                        render_mermaid_diagrams: true,
+                        parse_heading_slugs: true,
+                        render_metadata_blocks: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
             let mut this = Self {
-                selected_block: 0,
                 active_editor: None,
                 focus_handle: cx.focus_handle(),
                 workspace: workspace.clone(),
-                contents: None,
-                source_text: None,
-                list_state,
-                language_registry,
-                mermaid_state: Default::default(),
-                parsing_markdown_task: None,
+                self_handle: cx.weak_entity(),
+                _markdown_subscription: cx.observe(&markdown, |this: &mut Self, markdown: Entity<Markdown>, cx| {
+                    this.sync_active_root_block(cx);
+                    let is_parsing = markdown.read(cx).is_parsing();
+                    if this.markdown_parse_pending && !is_parsing {
+                        this.rendered_source_revision = this.submitted_source_revision;
+                        cx.emit(SearchEvent::MatchesInvalidated);
+                        cx.notify();
+                    }
+                    this.markdown_parse_pending = is_parsing;
+                }),
+                markdown,
+                active_source_index: None,
+                scroll_handle: ScrollHandle::new(),
                 image_cache: RetainAllImageCache::new(cx),
+                base_directory: None,
+                pending_update_task: None,
+                source_revision: 0,
+                submitted_source_revision: 0,
+                rendered_source_revision: 0,
+                hovered_url: None,
                 mode,
-                selection: Rc::new(RefCell::new(PreviewSelection::default())),
-                rendered_texts: Rc::new(RefCell::new(Vec::new())),
+                markdown_parse_pending: false,
+                nav_history: None,
+                pane_bounds: None,
+                is_resizing: false,
+                resize_has_dragged: false,
+                drag_width: None,
+                hovered_resize_edge: None,
             };
 
             this.set_editor(active_editor, window, cx);
 
-            if mode == MarkdownPreviewMode::Follow {
-                if let Some(workspace) = &workspace.upgrade() {
-                    cx.observe_in(workspace, window, |this, workspace, window, cx| {
-                        let item = workspace.read(cx).active_item(cx);
-                        this.workspace_updated(item, window, cx);
-                    })
-                    .detach();
-                } else {
-                    log::error!("Failed to listen to workspace updates");
+            match mode {
+                MarkdownPreviewMode::Follow => {
+                    if let Some(workspace) = &workspace.upgrade() {
+                        cx.observe_in(workspace, window, |this, workspace, window, cx| {
+                            let item = workspace.read(cx).active_item(cx);
+                            this.workspace_updated(item, window, cx);
+                        })
+                        .detach();
+                    } else {
+                        log::error!("Failed to listen to workspace updates");
+                    }
+                }
+                MarkdownPreviewMode::Default => {
+                    // After workspace restoration the bound editor may be an orphan that
+                    // wraps the right buffer but isn't the canonical Editor instance in
+                    // any pane. Re-binding to the workspace's editor for our buffer is
+                    // what restores cursor-driven scroll sync — `SelectionsChanged` only
+                    // fires from the editor the user actually interacts with.
+                    //
+                    // Subscribing to `workspace::Event` (rather than `observe`) keeps the
+                    // rebind check off the cursor-move hot path; `observe` would fire on
+                    // every workspace `cx.notify`.
+                    if let Some(workspace) = &workspace.upgrade() {
+                        cx.subscribe_in(workspace, window, Self::on_workspace_event).detach();
+                    }
                 }
             }
 
@@ -310,7 +516,41 @@ impl MarkdownPreviewView {
         }
     }
 
-    pub fn is_markdown_file<V>(editor: &Entity<Editor>, cx: &mut Context<V>) -> bool {
+    pub fn is_markdown_path(path: impl AsRef<Path>, languages: &Arc<LanguageRegistry>) -> bool {
+        languages
+            .language_for_file_path(path.as_ref())
+            .is_some_and(|language| language.name() == "Markdown".into())
+    }
+
+    pub fn open_for_project_path(
+        project_path: ProjectPath,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let open_buffer = workspace
+            .project()
+            .update(cx, |project, cx| project.open_buffer(project_path, cx));
+
+        cx.spawn_in(window, async move |workspace, cx| {
+            let Some(buffer) = open_buffer.await.log_err() else {
+                return;
+            };
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let project = workspace.project().clone();
+                    let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+                    let preview = Self::create_markdown_view(workspace, editor, window, cx);
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.add_item(Box::new(preview), true, true, None, window, cx);
+                    });
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    pub fn is_markdown_file(editor: &Entity<Editor>, cx: &App) -> bool {
         let buffer = editor.read(cx).buffer().read(cx);
         if let Some(buffer) = buffer.as_singleton()
             && let Some(language) = buffer.read(cx).language()
@@ -320,6 +560,26 @@ impl MarkdownPreviewView {
         false
     }
 
+    fn is_markdown_editor(workspace: &Workspace, editor: &Entity<Editor>, cx: &App) -> bool {
+        let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
+            return false;
+        };
+        let buffer = buffer.read(cx);
+        if let Some(language) = buffer.language() {
+            return language.name() == "Markdown".into();
+        }
+        let Some(file) = buffer.file() else {
+            return false;
+        };
+        let languages = workspace.project().read(cx).languages().clone();
+        let Some(markdown) = languages.available_language_for_name("Markdown") else {
+            return false;
+        };
+        languages
+            .language_for_file(file, None, cx)
+            .is_some_and(|language| language.name() == markdown.name())
+    }
+
     fn set_editor(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = &self.active_editor
             && active.editor == editor
@@ -327,939 +587,1416 @@ impl MarkdownPreviewView {
             return;
         }
 
-        self.selection.borrow_mut().clear();
-        self.rendered_texts.borrow_mut().clear();
-
+        let had_active_editor = self.active_editor.is_some();
         let subscription = cx.subscribe_in(&editor, window, |this, editor, event: &EditorEvent, window, cx| {
             match event {
                 EditorEvent::Edited { .. }
                 | EditorEvent::BufferEdited
                 | EditorEvent::DirtyChanged
                 | EditorEvent::ExcerptsEdited { .. } => {
-                    this.parse_markdown_from_active_editor(true, window, cx);
+                    this.update_markdown_from_active_editor(true, false, window, cx);
+                }
+                EditorEvent::TitleChanged => {
+                    this.source_revision += 1;
+                    this.base_directory = Self::get_folder_for_active_editor(editor.read(cx), cx);
+                    this.update_markdown_from_active_editor(false, false, window, cx);
+                    cx.emit(MarkdownPreviewEvent::SourceFileHandleChanged);
                 }
                 EditorEvent::SelectionsChanged { .. } => {
-                    let selection_range = editor.update(cx, |editor, cx| {
-                        editor
-                            .selections
-                            .last::<MultiBufferOffset>(&editor.display_snapshot(cx))
-                            .range()
+                    let (selection_start, editor_is_focused) = editor.update(cx, |editor, cx| {
+                        let index = Self::selected_source_index(editor, cx);
+                        let focused = editor.focus_handle(cx).is_focused(window);
+                        (index, focused)
                     });
-                    this.selected_block = this.get_block_index_under_cursor(selection_range);
-                    this.list_state.scroll_to_reveal_item(this.selected_block);
-                    cx.notify();
+                    if let Some(selection_start) = selection_start {
+                        let reveal = editor_is_focused || this.focus_handle.is_focused(window);
+                        this.sync_preview_to_source_index(selection_start, reveal, cx);
+                        cx.notify();
+                    }
                 }
                 _ => {}
             };
         });
 
+        self.base_directory = Self::get_folder_for_active_editor(editor.read(cx), cx);
+        self.source_revision += 1;
+        self.hovered_url = None;
         self.active_editor = Some(EditorState {
-            editor: editor.clone(),
+            editor,
             _subscription: subscription,
         });
-
-        self.parsing_markdown_task = None;
-
-        let (source_text, file_location) = {
-            let editor = editor.read(cx);
-            let source_text = editor.buffer().read(cx).snapshot(cx).text();
-            let file_location = Self::get_folder_for_active_editor(editor, cx);
-            (source_text, file_location)
-        };
-        let initial_contents = parse_markdown_sync(&source_text, file_location);
-        let needs_highlighting = initial_contents.has_highlighted_code_blocks();
-        let markdown_blocks_count = initial_contents.children.len();
-        self.mermaid_state.update(&initial_contents, cx);
-        self.contents = Some(initial_contents);
-        self.source_text = Some(source_text);
-        let old_count = self.list_state.item_count();
-        self.list_state.splice(0..old_count, markdown_blocks_count);
-
-        if needs_highlighting {
-            self.parse_markdown_from_active_editor(false, window, cx);
+        self.update_markdown_from_active_editor(false, true, window, cx);
+        if had_active_editor {
+            cx.emit(MarkdownPreviewEvent::SourceEditorChanged);
         }
-        cx.notify();
     }
 
-    fn parse_markdown_from_active_editor(
+    fn on_workspace_event(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        event: &workspace::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            event,
+            workspace::Event::ItemAdded { .. } | workspace::Event::ItemRemoved { .. }
+        ) {
+            return;
+        }
+        let candidate = self.find_canonical_editor(workspace.read(cx), cx);
+        if let Some(editor) = candidate
+            && self.active_editor.as_ref().is_none_or(|s| s.editor != editor)
+        {
+            self.set_editor(editor, window, cx);
+        }
+    }
+
+    fn find_canonical_editor(&self, workspace: &Workspace, cx: &App) -> Option<Entity<Editor>> {
+        let current = self.active_editor.as_ref()?.editor.clone();
+        let our_buffer = current.read(cx).buffer().read(cx).as_singleton()?;
+        let mut fallback = None;
+        for editor in workspace.items_of_type::<Editor>(cx) {
+            if editor.read(cx).buffer().read(cx).as_singleton().as_ref() != Some(&our_buffer) {
+                continue;
+            }
+            if editor == current {
+                return Some(current);
+            }
+            fallback.get_or_insert(editor);
+        }
+        fallback
+    }
+
+    fn update_markdown_from_active_editor(
         &mut self,
         wait_for_debounce: bool,
+        should_reveal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(state) = &self.active_editor {
             // if there is already a task to update the ui and the current task is also debounced (not high priority), do nothing
-            if wait_for_debounce && self.parsing_markdown_task.is_some() {
+            if wait_for_debounce && self.pending_update_task.is_some() {
                 return;
             }
-            self.parsing_markdown_task =
-                Some(self.parse_markdown_in_background(wait_for_debounce, state.editor.clone(), window, cx));
+            self.pending_update_task =
+                Some(self.schedule_markdown_update(wait_for_debounce, should_reveal, state.editor.clone(), window, cx));
         }
     }
 
-    fn parse_markdown_in_background(
+    fn schedule_markdown_update(
         &mut self,
         wait_for_debounce: bool,
+        should_reveal_selection: bool,
         editor: Entity<Editor>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let language_registry = self.language_registry.clone();
-
         cx.spawn_in(window, async move |view, cx| {
             if wait_for_debounce {
                 // Wait for the user to stop typing
                 cx.background_executor().timer(REPARSE_DEBOUNCE).await;
             }
 
-            let (contents, file_location) = view.update(cx, |_, cx| {
-                let editor = editor.read(cx);
-                let contents = editor.buffer().read(cx).snapshot(cx).text();
-                let file_location = MarkdownPreviewView::get_folder_for_active_editor(editor, cx);
-                (contents, file_location)
+            let update = view.update(cx, |view, cx| {
+                let is_active_editor = view
+                    .active_editor
+                    .as_ref()
+                    .is_some_and(|active_editor| active_editor.editor == editor);
+                if !is_active_editor {
+                    return None;
+                }
+
+                editor.update(cx, |editor, cx| {
+                    let contents = editor
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()?
+                        .read(cx)
+                        .as_rope()
+                        .to_string()
+                        .into();
+                    let selection_start = Self::selected_source_index(editor, cx)?;
+                    Some((contents, selection_start))
+                })
             })?;
 
-            let source_text = contents.clone();
-            let parsing_task =
-                cx.background_spawn(
-                    async move { parse_markdown(&contents, file_location, Some(language_registry)).await },
-                );
-            let contents = parsing_task.await;
-
             view.update(cx, move |view, cx| {
-                view.mermaid_state.update(&contents, cx);
-                let markdown_blocks_count = contents.children.len();
-                let is_same_source = view.source_text.as_deref() == Some(source_text.as_str());
-                if !is_same_source {
-                    view.selection.borrow_mut().clear();
+                if let Some((contents, selection_start)) = update {
+                    view.hovered_url = None;
+                    view.markdown.update(cx, |markdown, cx| {
+                        markdown.reset(contents, cx);
+                    });
+                    view.markdown_parse_pending = view.markdown.read(cx).is_parsing();
+                    view.submitted_source_revision = view.source_revision;
+                    if !view.markdown_parse_pending {
+                        view.rendered_source_revision = view.submitted_source_revision;
+                    }
+                    view.sync_preview_to_source_index(selection_start, should_reveal_selection, cx);
+                    cx.emit(SearchEvent::MatchesInvalidated);
                 }
-                let old_count = view.list_state.item_count();
-                let scroll_top = view.list_state.logical_scroll_top();
-                view.contents = Some(contents);
-                view.source_text = Some(source_text);
-                if is_same_source {
-                    // Highlight-only refresh for the exact same document snapshot.
-                } else if old_count == 0 {
-                    view.list_state.splice(0..0, markdown_blocks_count);
-                } else if old_count == markdown_blocks_count {
-                    view.list_state.splice(0..old_count, markdown_blocks_count);
-                    view.list_state.scroll_to(scroll_top);
-                } else {
-                    view.list_state.reset(markdown_blocks_count);
-                    view.list_state.scroll_to(scroll_top);
-                }
-                view.parsing_markdown_task = None;
+                view.pending_update_task = None;
                 cx.notify();
             })
         })
     }
 
-    fn move_cursor_to_block(&self, window: &mut Window, cx: &mut Context<Self>, selection: Range<MultiBufferOffset>) {
-        if let Some(state) = &self.active_editor {
-            state.editor.update(cx, |editor, cx| {
-                editor.change_selections(
-                    SelectionEffects::scroll(Autoscroll::center()),
-                    window,
-                    cx,
-                    |selections| selections.select_ranges(vec![selection]),
-                );
-                window.focus(&editor.focus_handle(cx), cx);
-            });
-        }
-    }
+    fn selected_source_index(editor: &Editor, cx: &mut App) -> Option<usize> {
+        let display_snapshot = editor.display_snapshot(cx);
+        let source_offset = editor
+            .selections
+            .last::<MultiBufferOffset>(&display_snapshot)
+            .range()
+            .start;
+        let buffer = editor.buffer().read(cx).as_singleton()?;
+        let buffer_id = buffer.read(cx).remote_id();
+        let (buffer_snapshot, buffer_offset) = display_snapshot
+            .buffer_snapshot()
+            .point_to_buffer_offset(source_offset)?;
 
-    /// The absolute path of the file that is currently being previewed.
-    fn get_folder_for_active_editor(editor: &Editor, cx: &App) -> Option<PathBuf> {
-        if let Some(file) = editor.file_at(MultiBufferOffset(0), cx) {
-            if let Some(file) = file.as_local() {
-                file.abs_path(cx).parent().map(|p| p.to_path_buf())
-            } else {
-                None
-            }
+        if buffer_snapshot.remote_id() == buffer_id {
+            Some(buffer_offset.0)
         } else {
             None
         }
     }
 
-    fn get_block_index_under_cursor(&self, selection_range: Range<MultiBufferOffset>) -> usize {
-        let mut block_index = None;
-        let cursor = selection_range.start.0;
-
-        let mut last_end = 0;
-        if let Some(content) = &self.contents {
-            for (i, block) in content.children.iter().enumerate() {
-                let Some(Range { start, end }) = block.source_range() else {
-                    continue;
-                };
-
-                // Check if the cursor is between the last block and the current block
-                if last_end <= cursor && cursor < start {
-                    block_index = Some(i.saturating_sub(1));
-                    break;
-                }
-
-                if start <= cursor && end >= cursor {
-                    block_index = Some(i);
-                    break;
-                }
-                last_end = end;
+    fn sync_preview_to_source_index(&mut self, source_index: usize, reveal: bool, cx: &mut Context<Self>) {
+        self.active_source_index = Some(source_index);
+        self.sync_active_root_block(cx);
+        self.markdown.update(cx, |markdown, cx| {
+            if reveal {
+                markdown.request_autoscroll_to_source_index(source_index, cx);
             }
-
-            if block_index.is_none() && last_end < cursor {
-                block_index = Some(content.children.len().saturating_sub(1));
-            }
-        }
-
-        block_index.unwrap_or_default()
+        });
     }
 
-    fn should_apply_padding_between(
-        current_block: &ParsedMarkdownElement,
-        next_block: Option<&ParsedMarkdownElement>,
-    ) -> bool {
-        !(current_block.is_list_item() && next_block.map(|b| b.is_list_item()).unwrap_or(false))
+    fn sync_active_root_block(&mut self, cx: &mut Context<Self>) {
+        self.markdown.update(cx, |markdown, cx| {
+            markdown.set_active_root_for_source_index(self.active_source_index, cx);
+        });
+    }
+
+    fn navigate_to_link_target(
+        &mut self,
+        target: Option<PreviewLinkTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            None => {}
+            Some(PreviewLinkTarget::Heading(slug)) => {
+                self.markdown.update(cx, |markdown, cx| {
+                    markdown.scroll_to_heading_when_parsed(slug, cx);
+                });
+            }
+            Some(PreviewLinkTarget::Position { row, column }) => {
+                let Some(editor) = self.active_editor.as_ref().map(|state| state.editor.clone()) else {
+                    return;
+                };
+                let Some(source_index) = editor.read(cx).buffer().read(cx).as_singleton().map(|buffer| {
+                    let snapshot = buffer.read(cx).snapshot();
+                    let point = snapshot.point_from_external_input(row, column);
+                    snapshot.point_to_offset(point)
+                }) else {
+                    return;
+                };
+                Self::change_selection_to_source_index(&editor, source_index, false, window, cx);
+                self.sync_preview_to_source_index(source_index, true, cx);
+            }
+        }
+    }
+
+    fn change_selection_to_source_index(
+        editor: &Entity<Editor>,
+        source_index: usize,
+        move_focus: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        editor.update(cx, |editor, cx| {
+            let selection = MultiBufferOffset(source_index)..MultiBufferOffset(source_index);
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_ranges(vec![selection]),
+            );
+            if move_focus {
+                window.focus(&editor.focus_handle(cx), cx);
+            }
+        });
+    }
+
+    /// The absolute path of the file that is currently being previewed.
+    fn get_folder_for_active_editor(editor: &Editor, cx: &App) -> Option<PathBuf> {
+        let file = editor.file_at(MultiBufferOffset(0), cx)?;
+        let project_path = ProjectPath::from_file(file.as_ref(), cx);
+        let absolute_path = editor
+            .project()
+            .and_then(|project| project.read(cx).absolute_path(&project_path, cx))
+            .or_else(|| file.as_local().map(|file| file.abs_path(cx)))?;
+        absolute_path.parent().map(Path::to_path_buf)
+    }
+
+    fn project_path_for_active_editor(editor: &Editor, cx: &App) -> Option<ProjectPath> {
+        let file = editor.file_at(MultiBufferOffset(0), cx)?;
+        Some(ProjectPath::from_file(file.as_ref(), cx))
+    }
+
+    fn line_scroll_amount(&self, cx: &App) -> Pixels {
+        let settings = ThemeSettings::get_global(cx);
+        settings.markdown_preview_font_size(cx) * settings.buffer_line_height.value()
+    }
+
+    fn increase_font_size(&mut self, action: &IncreaseBufferFontSize, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_font_size(action.persist, px(1.0), cx);
+    }
+
+    fn decrease_font_size(&mut self, action: &DecreaseBufferFontSize, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_font_size(action.persist, px(-1.0), cx);
+    }
+
+    fn adjust_font_size(&mut self, persist: bool, delta: Pixels, cx: &mut Context<Self>) {
+        if persist {
+            let Ok(fs) = self
+                .workspace
+                .read_with(cx, |workspace, _| workspace.app_state().fs.clone())
+            else {
+                return;
+            };
+            update_settings_file(
+                fs,
+                cx,
+                Box::new(move |settings, cx| {
+                    let size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx) + delta;
+                    settings.markdown_preview.get_or_insert_default().font_size =
+                        Some(f32::from(theme::clamp_font_size(size)).into());
+                }),
+            );
+        } else {
+            theme::adjust_markdown_preview_font_size(cx, |size| size + delta);
+        }
+    }
+
+    fn reset_font_size(&mut self, action: &ResetBufferFontSize, _: &mut Window, cx: &mut Context<Self>) {
+        if action.persist {
+            let Ok(fs) = self
+                .workspace
+                .read_with(cx, |workspace, _| workspace.app_state().fs.clone())
+            else {
+                return;
+            };
+            update_settings_file(
+                fs,
+                cx,
+                Box::new(move |settings, _| {
+                    reset_persisted_font_size(settings);
+                }),
+            );
+        } else {
+            theme::reset_markdown_preview_font_size(cx);
+        }
+    }
+
+    fn scroll_by_amount(&self, distance: Pixels) {
+        let offset = self.scroll_handle.offset();
+        self.scroll_handle.set_offset(point(offset.x, offset.y - distance));
     }
 
     fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
-        let viewport_height = self.list_state.viewport_bounds().size.height;
+        let viewport_height = self.scroll_handle.bounds().size.height;
         if viewport_height.is_zero() {
             return;
         }
 
-        self.list_state.scroll_by(-viewport_height);
+        self.scroll_by_amount(-viewport_height);
         cx.notify();
     }
 
     fn scroll_page_down(&mut self, _: &ScrollPageDown, _window: &mut Window, cx: &mut Context<Self>) {
-        let viewport_height = self.list_state.viewport_bounds().size.height;
+        let viewport_height = self.scroll_handle.bounds().size.height;
         if viewport_height.is_zero() {
             return;
         }
 
-        self.list_state.scroll_by(viewport_height);
+        self.scroll_by_amount(viewport_height);
         cx.notify();
     }
 
     fn scroll_up(&mut self, _: &ScrollUp, window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
+        if let Some(bounds) = self.scroll_handle.bounds_for_item(self.scroll_handle.top_item()) {
             let item_height = bounds.size.height;
             // Scroll no more than the rough equivalent of a large headline
             let max_height = window.rem_size() * 2;
             let scroll_height = min(item_height, max_height);
-            self.list_state.scroll_by(-scroll_height);
+            self.scroll_by_amount(-scroll_height);
+        } else {
+            let scroll_height = self.line_scroll_amount(cx);
+            if !scroll_height.is_zero() {
+                self.scroll_by_amount(-scroll_height);
+            }
         }
         cx.notify();
     }
 
     fn scroll_down(&mut self, _: &ScrollDown, window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
+        if let Some(bounds) = self.scroll_handle.bounds_for_item(self.scroll_handle.top_item()) {
             let item_height = bounds.size.height;
             // Scroll no more than the rough equivalent of a large headline
             let max_height = window.rem_size() * 2;
             let scroll_height = min(item_height, max_height);
-            self.list_state.scroll_by(scroll_height);
+            self.scroll_by_amount(scroll_height);
+        } else {
+            let scroll_height = self.line_scroll_amount(cx);
+            if !scroll_height.is_zero() {
+                self.scroll_by_amount(scroll_height);
+            }
         }
         cx.notify();
     }
 
     fn scroll_up_by_item(&mut self, _: &ScrollUpByItem, _window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
-            self.list_state.scroll_by(-bounds.size.height);
+        if let Some(bounds) = self.scroll_handle.bounds_for_item(self.scroll_handle.top_item()) {
+            self.scroll_by_amount(-bounds.size.height);
         }
         cx.notify();
     }
 
     fn scroll_down_by_item(&mut self, _: &ScrollDownByItem, _window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
-            self.list_state.scroll_by(bounds.size.height);
+        if let Some(bounds) = self.scroll_handle.bounds_for_item(self.scroll_handle.top_item()) {
+            self.scroll_by_amount(bounds.size.height);
         }
         cx.notify();
     }
 
     fn scroll_to_top(&mut self, _: &ScrollToTop, _window: &mut Window, cx: &mut Context<Self>) {
-        self.list_state.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        });
+        self.scroll_handle.scroll_to_item(0);
         cx.notify();
     }
 
     fn scroll_to_bottom(&mut self, _: &ScrollToBottom, _window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.list_state.item_count();
-        if count > 0 {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: count - 1,
-                offset_in_item: px(0.),
-            });
-        }
+        self.scroll_handle.scroll_to_bottom();
         cx.notify();
     }
 
-    fn scroll_to_heading(&mut self, id: &str, _window: &mut Window, _cx: &mut Context<Self>) {
-        if let Some(contents) = &self.contents {
-            let id = &id[1..];
-            // Fid index of header that matches the ID
-            if let Some((idx, _)) = contents.children.iter().enumerate().find(|(_, child)| match child {
-                ParsedMarkdownElement::Heading(ParsedMarkdownHeading { contents, .. }) => {
-                    contents.iter().any(|content| match content {
-                        MarkdownParagraphChunk::Text(ParsedMarkdownText { contents, .. }) => {
-                            contents.to_lowercase().replace(" ", "-").contains(id)
-                        }
-                        _ => false,
+    fn close_and_return_to_editor(&mut self, _: &CloseAndReturnToEditor, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor.as_ref().map(|state| state.editor.clone()) else {
+            return;
+        };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let preview_id = cx.entity_id();
+
+        window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let Some(pane) = pane_for_item_id(workspace, preview_id, cx) else {
+                    return;
+                };
+                if !workspace.activate_item(&editor, true, true, window, cx) {
+                    let editor_entity_id = editor.entity_id();
+                    // Re-adding the source emits `ItemAdded`; suppress its automatic preview for the editor's lifetime.
+                    cx.global_mut::<SuppressedAutoPreviews>().0.insert(editor_entity_id);
+
+                    App::observe_release(cx, &editor, move |_, cx| {
+                        cx.global_mut::<SuppressedAutoPreviews>().0.remove(&editor_entity_id);
                     })
+                    .detach();
+
+                    workspace.add_item(pane.clone(), Box::new(editor), None, true, true, window, cx);
                 }
-                _ => false,
-            }) {
-                self.list_state.scroll_to_reveal_item(idx);
-            }
-        }
-    }
 
-    fn last_selectable_point(&self) -> Option<SelectionPoint> {
-        let contents = self.contents.as_ref()?;
-        for (block_ix, block) in contents.children.iter().enumerate().rev() {
-            let segments = extract_block_text_segments(block);
-            if let Some((segment_ix, text)) = segments.iter().enumerate().next_back() {
-                return Some(SelectionPoint {
-                    block_ix,
-                    segment_ix,
-                    byte_offset: text.len(),
-                });
-            }
-        }
-        None
-    }
-
-    fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection.borrow().ordered()?;
-        if start >= end {
-            return None;
-        }
-        let contents = self.contents.as_ref()?;
-        if contents.children.is_empty() {
-            return None;
-        }
-
-        let start_key = start.key();
-        let end_key = end.key();
-        let start_block = start.block_ix;
-        let end_block = end.block_ix.min(contents.children.len() - 1);
-        let mut pieces: Vec<(usize, String)> = Vec::new();
-
-        for block_ix in start_block..=end_block {
-            let Some(block) = contents.children.get(block_ix) else {
-                continue;
-            };
-            for (segment_ix, text) in extract_block_text_segments(block).into_iter().enumerate() {
-                let key = (block_ix, segment_ix);
-                if key < start_key || key > end_key {
-                    continue;
-                }
-                let len = text.len();
-                let raw_start = if key == start_key { start.byte_offset } else { 0 };
-                let raw_end = if key == end_key { end.byte_offset } else { len };
-                let from = floor_char_boundary(&text, raw_start.min(len));
-                let to = floor_char_boundary(&text, raw_end.min(len));
-                if from < to {
-                    pieces.push((block_ix, text[from..to].to_string()));
-                }
-            }
-        }
-
-        if pieces.is_empty() {
-            return None;
-        }
-        let mut result = String::new();
-        let mut previous_block = None;
-        for (block_ix, piece) in pieces {
-            if let Some(previous_block) = previous_block {
-                if previous_block == block_ix {
-                    result.push('\n');
-                } else {
-                    result.push_str("\n\n");
-                }
-            }
-            result.push_str(&piece);
-            previous_block = Some(block_ix);
-        }
-        Some(result)
-    }
-
-    fn copy(&mut self, _: &markdown::Copy, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-
-    fn select_all(&mut self, _: &editor::actions::SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(end) = self.last_selectable_point() {
-            let mut selection = self.selection.borrow_mut();
-            selection.anchor = Some(SelectionPoint::START);
-            selection.head = Some(end);
-            selection.dragging = false;
-        }
-        cx.notify();
-    }
-}
-
-fn floor_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn surrounding_line_range(text: &str, byte_index: usize) -> Range<usize> {
-    let index = floor_char_boundary(text, byte_index);
-    let start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
-    let mut end = text[index..].find('\n').map_or(text.len(), |newline| index + newline);
-    if end > start && text.as_bytes()[end - 1] == b'\r' {
-        end -= 1;
-    }
-    start..end
-}
-
-fn previous_char_boundary(text: &str, index: usize) -> usize {
-    if index == 0 {
-        return 0;
-    }
-    text[..index.min(text.len())]
-        .char_indices()
-        .next_back()
-        .map(|(ix, _)| ix)
-        .unwrap_or(0)
-}
-
-fn surrounding_word_range(text: &str, byte_index: usize) -> Range<usize> {
-    if text.is_empty() {
-        return 0..0;
-    }
-    let mut index = floor_char_boundary(text, byte_index);
-    let character = if index < text.len() {
-        let character = text[index..].chars().next().unwrap();
-        if character.is_whitespace() && index > 0 {
-            let previous_start = previous_char_boundary(text, index);
-            let previous = text[previous_start..].chars().next().unwrap();
-            if !previous.is_whitespace() {
-                index = previous_start;
-                previous
-            } else {
-                character
-            }
-        } else {
-            character
-        }
-    } else {
-        let previous_start = previous_char_boundary(text, index);
-        if previous_start == index {
-            return index..index;
-        }
-        index = previous_start;
-        text[index..].chars().next().unwrap()
-    };
-
-    if character.is_whitespace() {
-        return index..index + character.len_utf8();
-    }
-
-    let mut start = index;
-    while start > 0 {
-        let previous = previous_char_boundary(text, start);
-        let character = text[previous..].chars().next().unwrap();
-        if character.is_whitespace() {
-            break;
-        }
-        start = previous;
-    }
-
-    let mut end = index + character.len_utf8();
-    while end < text.len() {
-        let character = text[end..].chars().next().unwrap();
-        if character.is_whitespace() {
-            break;
-        }
-        end += character.len_utf8();
-    }
-
-    start..end
-}
-
-fn hit_test_segment_exact(
-    segments: &[RenderedTextSegment],
-    position: Point<Pixels>,
-) -> Option<(&RenderedTextSegment, usize)> {
-    for segment in segments {
-        if segment.text.is_empty() {
-            continue;
-        }
-        if segment.layout.bounds().contains(&position) {
-            let index = match segment.layout.index_for_position(position) {
-                Ok(index) | Err(index) => index,
-            };
-            return Some((segment, index));
-        }
-    }
-    None
-}
-
-fn hit_test_segment_nearest(
-    segments: &[RenderedTextSegment],
-    position: Point<Pixels>,
-) -> Option<(&RenderedTextSegment, usize)> {
-    let mut best: Option<(&RenderedTextSegment, (f32, f32, f32))> = None;
-    for segment in segments {
-        if segment.text.is_empty() {
-            continue;
-        }
-        let bounds = segment.layout.bounds();
-        let dx = if position.x < bounds.left() {
-            f32::from(bounds.left() - position.x)
-        } else if position.x > bounds.right() {
-            f32::from(position.x - bounds.right())
-        } else {
-            0.
-        };
-        let dy = if position.y < bounds.top() {
-            f32::from(bounds.top() - position.y)
-        } else if position.y > bounds.bottom() {
-            f32::from(position.y - bounds.bottom())
-        } else {
-            0.
-        };
-        let score = (dx * dx + dy * dy, dy, dx);
-        if best.is_none_or(|(_, best_score)| score < best_score) {
-            best = Some((segment, score));
-        }
-    }
-
-    let (segment, _) = best?;
-    let index = match segment.layout.index_for_position(position) {
-        Ok(index) | Err(index) => index,
-    };
-    Some((segment, index))
-}
-
-fn filter_visible_segments(
-    raw: &[RenderedTextSegment],
-    list_state: &ListState,
-    viewport: Bounds<Pixels>,
-) -> Vec<RenderedTextSegment> {
-    let mut seen = HashSet::new();
-    let mut filtered = Vec::new();
-    for segment in raw.iter().rev() {
-        if !seen.insert((segment.block_ix, segment.segment_ix)) {
-            continue;
-        }
-        let Some(item_bounds) = list_state.bounds_for_item(segment.block_ix) else {
-            continue;
-        };
-        if !item_bounds.intersects(&viewport) {
-            continue;
-        }
-        filtered.push(segment.clone());
-    }
-    filtered.reverse();
-    filtered
-}
-
-fn paint_segment_selection(
-    layout: &gpui::TextLayout,
-    start: usize,
-    end: usize,
-    clip_bounds: Bounds<Pixels>,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let Some(start_position) = layout.position_for_index(start) else {
-        return;
-    };
-    let Some(end_position) = layout.position_for_index(end) else {
-        return;
-    };
-    let layout_bounds = layout.bounds();
-    let line_height = layout.line_height();
-    let clip_bounds = clip_bounds.intersect(&layout_bounds);
-
-    let paint_rect = |window: &mut Window, top_left: Point<Pixels>, bottom_right: Point<Pixels>| {
-        let rect = Bounds::from_corners(top_left, bottom_right).intersect(&clip_bounds);
-        if rect.size.width > px(0.) && rect.size.height > px(0.) {
-            window.paint_quad(quad(
-                rect,
-                Pixels::ZERO,
-                color,
-                Edges::default(),
-                Hsla::transparent_black(),
-                BorderStyle::default(),
-            ));
-        }
-    };
-
-    if start_position.y == end_position.y {
-        if end_position.x > start_position.x {
-            paint_rect(
-                window,
-                start_position,
-                point(end_position.x, end_position.y + line_height),
-            );
-        }
-    } else if end_position.y > start_position.y {
-        paint_rect(
-            window,
-            start_position,
-            point(layout_bounds.right(), start_position.y + line_height),
-        );
-        if end_position.y > start_position.y + line_height {
-            paint_rect(
-                window,
-                point(layout_bounds.left(), start_position.y + line_height),
-                point(layout_bounds.right(), end_position.y),
-            );
-        }
-        paint_rect(
-            window,
-            point(layout_bounds.left(), end_position.y),
-            point(end_position.x, end_position.y + line_height),
-        );
-    }
-}
-
-fn paint_selection_overlay(
-    segments: &[RenderedTextSegment],
-    start: SelectionPoint,
-    end: SelectionPoint,
-    clip_bounds: Bounds<Pixels>,
-    color: Hsla,
-    window: &mut Window,
-) {
-    if start >= end {
-        return;
-    }
-    let start_key = start.key();
-    let end_key = end.key();
-    for segment in segments {
-        let key = (segment.block_ix, segment.segment_ix);
-        if key < start_key || key > end_key {
-            continue;
-        }
-        let text = segment.text.as_ref();
-        if text.is_empty() {
-            continue;
-        }
-        let start_offset = if key == start_key { start.byte_offset } else { 0 };
-        let end_offset = if key == end_key { end.byte_offset } else { text.len() };
-        let from = floor_char_boundary(text, start_offset.min(text.len()));
-        let to = floor_char_boundary(text, end_offset.min(text.len()));
-        if from >= to {
-            continue;
-        }
-        paint_segment_selection(&segment.layout, from, to, clip_bounds, color, window);
-    }
-}
-
-struct PreviewSelectionLayer {
-    inner: List,
-    selection: Rc<RefCell<PreviewSelection>>,
-    rendered_texts: Rc<RefCell<Vec<RenderedTextSegment>>>,
-    list_state: ListState,
-    focus_handle: FocusHandle,
-}
-
-struct PreviewSelectionPrepaintState {
-    hitbox: Hitbox,
-    segment_hitboxes: Vec<Hitbox>,
-    segments: Rc<Vec<RenderedTextSegment>>,
-    list_prepaint: ListPrepaintState,
-    bounds: Bounds<Pixels>,
-}
-
-impl IntoElement for PreviewSelectionLayer {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for PreviewSelectionLayer {
-    type RequestLayoutState = ();
-    type PrepaintState = PreviewSelectionPrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        self.inner.request_layout(id, inspector_id, window, cx)
-    }
-
-    fn prepaint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        self.rendered_texts.borrow_mut().clear();
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let list_prepaint = self
-            .inner
-            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
-
-        let filtered = {
-            let raw = self.rendered_texts.borrow();
-            filter_visible_segments(&raw, &self.list_state, bounds)
-        };
-        *self.rendered_texts.borrow_mut() = filtered.clone();
-        let segments = Rc::new(filtered);
-
-        let mut segment_hitboxes = Vec::new();
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for segment in segments.iter() {
-                if segment.text.is_empty() {
-                    continue;
-                }
-                let segment_bounds = segment.layout.bounds().intersect(&bounds);
-                if segment_bounds.size.width > px(0.) && segment_bounds.size.height > px(0.) {
-                    segment_hitboxes.push(window.insert_hitbox(segment_bounds, HitboxBehavior::Normal));
-                }
-            }
+                pane.update(cx, |pane, cx| {
+                    pane.close_item_by_id(preview_id, SaveIntent::Skip, window, cx)
+                })
+                .detach_and_log_err(cx);
+            });
         });
-
-        PreviewSelectionPrepaintState {
-            hitbox,
-            segment_hitboxes,
-            segments,
-            list_prepaint,
-            bounds,
-        }
     }
 
-    fn paint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
+    /// Returns the theme chosen in `markdown_preview.theme`, or falls back to
+    /// the active theme when unset or missing.
+    fn resolve_preview_theme(&self, cx: &App) -> Arc<Theme> {
+        let theme_settings = ThemeSettings::get_global(cx);
+        theme_settings
+            .markdown_preview_theme
+            .as_ref()
+            .and_then(|theme_selection| {
+                let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
+                ThemeRegistry::global(cx).get(&theme_name.0).ok()
+            })
+            .unwrap_or_else(|| cx.theme().clone())
+    }
+
+    fn render_markdown_element(
+        &self,
+        theme: &Arc<Theme>,
         window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> MarkdownElement {
+        let active_editor = self.active_editor.as_ref().map(|state| state.editor.clone());
+        let source_project_path = active_editor
+            .as_ref()
+            .and_then(|editor| Self::project_path_for_active_editor(editor.read(cx), cx));
+        let source_revision = self.rendered_source_revision;
+
+        let mut project = None;
+        let mut workspace_directory = None;
+        if let Some(workspace_entity) = self.workspace.upgrade() {
+            let project_entity = workspace_entity.read(cx).project().clone();
+            if let Some(tree) = project_entity.read(cx).worktrees(cx).next() {
+                workspace_directory = Some(tree.read(cx).abs_path().to_path_buf());
+            }
+            project = Some(project_entity);
+        }
+
+        let markdown_style = MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
+
+        let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
+            .input_focus_handle(self.focus_handle.clone())
+            .code_block_renderer(CodeBlockRenderer::Default {
+                copy_button_visibility: CopyButtonVisibility::VisibleOnHover,
+                wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+                border: false,
+            })
+            .scroll_handle(self.scroll_handle.clone())
+            .show_root_block_markers()
+            .image_resolver({
+                let base_directory = self.base_directory.clone();
+                move |dest_url, cx| {
+                    resolve_preview_image(
+                        dest_url,
+                        base_directory.as_deref(),
+                        workspace_directory.as_deref(),
+                        project.as_ref(),
+                        source_project_path.as_ref(),
+                        PathStyle::local(),
+                        cx,
+                    )
+                }
+            })
+            .on_url_click({
+                let view_handle = cx.entity().downgrade();
+                let workspace = self.workspace.clone();
+                let base_directory = self.base_directory.clone();
+                move |url, window, cx| {
+                    handle_url_click(
+                        url,
+                        &view_handle,
+                        source_revision,
+                        base_directory.clone(),
+                        &workspace,
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .can_open_image_fallback({
+                let view = cx.entity().downgrade();
+                let workspace = self.workspace.clone();
+                move |window, cx| request_preview_link_trust(&view, source_revision, &workspace, window, cx)
+            })
+            .on_url_hover({
+                let view_handle = cx.entity().downgrade();
+                move |hovered_url, _window, cx| {
+                    view_handle
+                        .update(cx, |view, cx| {
+                            if view.hovered_url != hovered_url {
+                                view.hovered_url = hovered_url;
+                                cx.notify();
+                            }
+                        })
+                        .log_err();
+                }
+            });
+
+        if let Some(active_editor) = active_editor {
+            let editor_for_checkbox = active_editor.clone();
+            let view_handle = cx.entity().downgrade();
+            markdown_element = markdown_element
+                .on_source_click(move |source_index, click_count, window, cx| {
+                    if click_count == 1 {
+                        Self::change_selection_to_source_index(&active_editor, source_index, false, window, cx);
+                    }
+                    false
+                })
+                .on_checkbox_toggle(move |source_range, new_checked, window, cx| {
+                    Self::apply_checkbox_toggle_to_editor(&editor_for_checkbox, source_range, new_checked, cx);
+                    Self::refresh_preview(view_handle.clone(), window, cx);
+                });
+        }
+
+        markdown_element
+    }
+
+    fn apply_checkbox_toggle_to_editor(
+        editor: &Entity<Editor>,
+        source_range: std::ops::Range<usize>,
+        new_checked: bool,
         cx: &mut App,
     ) {
-        for hitbox in &prepaint.segment_hitboxes {
-            window.set_cursor_style(CursorStyle::IBeam, hitbox);
-        }
+        let task_marker = if new_checked { "[x]" } else { "[ ]" };
+        let expected_existing_marker = if new_checked { "[ ]" } else { "[x]" };
 
-        self.inner.paint(
-            id,
-            inspector_id,
-            prepaint.bounds,
-            request_layout,
-            &mut prepaint.list_prepaint,
-            window,
-            cx,
-        );
+        editor.update(cx, |editor, cx| {
+            let existing_marker: String = editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .text_for_range(MultiBufferOffset(source_range.start)..MultiBufferOffset(source_range.end))
+                .collect();
 
-        let current_view = window.current_view();
-        let segments = prepaint.segments.clone();
-        let layer_bounds = prepaint.bounds;
+            debug_assert_eq!(existing_marker, expected_existing_marker);
 
-        window.on_mouse_event({
-            let selection_state = self.selection.clone();
-            let segments = segments.clone();
-            let hitbox = prepaint.hitbox.clone();
-            let focus_handle = self.focus_handle.clone();
-            move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                    return;
-                }
-                if !hitbox.is_hovered(window) || event.modifiers.secondary() {
-                    return;
-                }
-                let (anchor, head, stop_propagation) = if event.click_count >= 2 {
-                    let Some((segment, index)) = hit_test_segment_exact(&segments, event.position) else {
-                        return;
-                    };
-                    let text = segment.text.as_ref();
-                    let index = floor_char_boundary(text, index.min(text.len()));
-                    if event.click_count == 2 {
-                        let range = surrounding_word_range(text, index);
-                        (
-                            SelectionPoint {
-                                block_ix: segment.block_ix,
-                                segment_ix: segment.segment_ix,
-                                byte_offset: range.start,
-                            },
-                            SelectionPoint {
-                                block_ix: segment.block_ix,
-                                segment_ix: segment.segment_ix,
-                                byte_offset: range.end,
-                            },
-                            true,
-                        )
-                    } else {
-                        let range = surrounding_line_range(text, index);
-                        (
-                            SelectionPoint {
-                                block_ix: segment.block_ix,
-                                segment_ix: segment.segment_ix,
-                                byte_offset: range.start,
-                            },
-                            SelectionPoint {
-                                block_ix: segment.block_ix,
-                                segment_ix: segment.segment_ix,
-                                byte_offset: range.end,
-                            },
-                            true,
-                        )
-                    }
-                } else {
-                    let Some((segment, index)) = hit_test_segment_nearest(&segments, event.position) else {
-                        return;
-                    };
-                    let text = segment.text.as_ref();
-                    let byte_offset = floor_char_boundary(text, index.min(text.len()));
-                    let point = SelectionPoint {
-                        block_ix: segment.block_ix,
-                        segment_ix: segment.segment_ix,
-                        byte_offset,
-                    };
-                    (point, point, false)
-                };
-                {
-                    let mut selection = selection_state.borrow_mut();
-                    selection.anchor = Some(anchor);
-                    selection.head = Some(head);
-                    selection.dragging = true;
-                }
-                window.focus(&focus_handle, cx);
-                if stop_propagation {
-                    cx.stop_propagation();
-                }
-                cx.notify(current_view);
-            }
+            editor.edit(
+                [(
+                    MultiBufferOffset(source_range.start)..MultiBufferOffset(source_range.end),
+                    task_marker,
+                )],
+                cx,
+            );
         });
+    }
 
-        window.on_mouse_event({
-            let selection_state = self.selection.clone();
-            let segments = segments.clone();
-            move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || !event.dragging() {
-                    return;
-                }
-                if !selection_state.borrow().dragging {
-                    return;
-                }
-                let Some((segment, index)) = hit_test_segment_nearest(&segments, event.position) else {
-                    return;
-                };
-                let byte_offset = floor_char_boundary(segment.text.as_ref(), index.min(segment.text.len()));
-                let head = SelectionPoint {
-                    block_ix: segment.block_ix,
-                    segment_ix: segment.segment_ix,
-                    byte_offset,
-                };
-                let changed = {
-                    let mut selection = selection_state.borrow_mut();
-                    if selection.head == Some(head) {
-                        false
-                    } else {
-                        selection.head = Some(head);
-                        true
-                    }
-                };
-                if changed {
-                    cx.notify(current_view);
-                }
+    fn refresh_preview(view_handle: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        if let Some(view) = view_handle.upgrade() {
+            let preview_is_focused = view.read(cx).focus_handle.contains_focused(window, cx);
+            if !preview_is_focused {
+                return;
             }
-        });
 
-        window.on_mouse_event({
-            let selection_state = self.selection.clone();
-            move |event: &MouseUpEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                    return;
-                }
-                let was_dragging = {
-                    let mut selection = selection_state.borrow_mut();
-                    let was_dragging = selection.dragging;
-                    selection.dragging = false;
-                    was_dragging
-                };
-                if was_dragging {
-                    cx.notify(current_view);
-                }
-            }
-        });
-
-        if let Some((start, end)) = self.selection.borrow().ordered() {
-            let color = cx.theme().colors().element_selection_background;
-            window.with_content_mask(Some(ContentMask { bounds: layer_bounds }), |window| {
-                paint_selection_overlay(&segments, start, end, layer_bounds, color, window);
+            cx.update_entity(&view, |this, cx| {
+                this.update_markdown_from_active_editor(false, false, window, cx);
             });
         }
     }
+}
+
+fn request_preview_link_trust(
+    view: &WeakEntity<MarkdownPreviewView>,
+    source_revision: usize,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<bool> {
+    let _ = (view, source_revision, workspace, window, cx);
+    Task::ready(true)
+}
+
+fn handle_url_click(
+    url: SharedString,
+    view: &WeakEntity<MarkdownPreviewView>,
+    source_revision: usize,
+    base_directory: Option<PathBuf>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (path_part, fragment) = {
+        let (path_part, fragment) = split_local_url_fragment(url.as_ref());
+        (path_part.to_string(), fragment.map(str::to_string))
+    };
+
+    if path_part.is_empty() {
+        if let Some(fragment) = fragment {
+            let view = view.clone();
+            let slug = SharedString::from(fragment);
+            window.defer(cx, move |window, cx| {
+                if let Some(view) = view.upgrade() {
+                    if view.read(cx).source_revision != source_revision {
+                        return;
+                    }
+                    let markdown = view.read(cx).markdown.clone();
+                    let active_editor = view.read(cx).active_editor.as_ref().map(|state| state.editor.clone());
+
+                    let source_index = markdown.update(cx, |markdown, cx| markdown.scroll_to_heading(&slug, cx));
+
+                    if let Some(source_index) = source_index
+                        && let Some(editor) = active_editor
+                    {
+                        MarkdownPreviewView::change_selection_to_source_index(&editor, source_index, true, window, cx);
+                    }
+                }
+            });
+        }
+    } else {
+        let path_part = SharedString::from(path_part);
+        let fragment = fragment.map(SharedString::from);
+        let view = view.clone();
+        let workspace = workspace.clone();
+        window
+            .spawn(cx, async move |cx| {
+                cx.update(|window, cx| {
+                    if view
+                        .read_with(cx, |view, _| view.source_revision == source_revision)
+                        .unwrap_or(false)
+                    {
+                        open_preview_url(path_part, fragment, base_directory, Some(view), &workspace, window, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+    }
+}
+
+fn open_preview_url(
+    url: SharedString,
+    fragment: Option<SharedString>,
+    base_directory: Option<PathBuf>,
+    source_view: Option<WeakEntity<MarkdownPreviewView>>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let decoded_path = urlencoding::decode(&url).unwrap_or_else(|_| Cow::Borrowed(&url));
+
+    // Only `://` URLs skip local handling (a scheme check would misclassify `main.rs:2`); ambiguous links like `tel:123` are tried as files first, then fall back to the URL handler.
+    if !decoded_path.contains("://") {
+        let parsed_path = PathWithPosition::parse_str(&decoded_path);
+        let fragment_position = fragment
+            .as_deref()
+            .and_then(|fragment| fragment.strip_prefix('L'))
+            .and_then(source_position_from_fragment);
+
+        if !window.modifiers().alt
+            && workspace
+                .read_with(cx, |workspace, cx| {
+                    MarkdownPreviewView::is_markdown_path(&parsed_path.path, workspace.project().read(cx).languages())
+                })
+                .is_ok_and(|is_markdown| is_markdown)
+        {
+            let link_target = if let Some(row) = parsed_path.row {
+                Some(PreviewLinkTarget::Position {
+                    row: row.saturating_sub(1),
+                    column: parsed_path.column.unwrap_or(1).saturating_sub(1),
+                })
+            } else if let Some((row, column)) = fragment_position {
+                Some(PreviewLinkTarget::Position { row, column })
+            } else {
+                fragment.map(PreviewLinkTarget::Heading)
+            };
+            open_markdown_link_in_preview(
+                parsed_path.path.to_string_lossy().into_owned(),
+                link_target,
+                decoded_path.into_owned(),
+                base_directory,
+                source_view,
+                workspace,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let path_with_position = if parsed_path.row.is_some() {
+            Some(decoded_path.to_string())
+        } else {
+            fragment_position.map(|(row, column)| {
+                if column == 0 {
+                    format!("{decoded_path}:{}", row + 1)
+                } else {
+                    format!("{decoded_path}:{}:{}", row + 1, column + 1)
+                }
+            })
+        };
+
+        if let Some(path_with_position) = path_with_position {
+            open_preview_path_with_position(
+                path_with_position,
+                decoded_path.into_owned(),
+                base_directory,
+                workspace,
+                window,
+                cx,
+            );
+            return;
+        }
+    }
+
+    if workspace.upgrade().is_some() {
+        open_url_or_file(workspace, &decoded_path, base_directory.as_deref(), window, cx);
+    } else {
+        cx.open_url(url.as_ref());
+    }
+}
+
+fn split_local_url_fragment(url: &str) -> (&str, Option<&str>) {
+    let has_uri_scheme = (|| {
+        let mut chars = url.chars();
+        if !matches!(chars.next(), Some(c) if c.is_ascii_alphabetic()) {
+            return false;
+        }
+        for c in chars {
+            if c == ':' {
+                return true;
+            }
+            if !(c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+                return false;
+            }
+        }
+        false
+    })();
+    if has_uri_scheme {
+        return (url, None);
+    }
+    match url.find('#') {
+        Some(pos) => {
+            let path = &url[..pos];
+            let fragment = &url[pos + 1..];
+            (path, (!fragment.is_empty()).then_some(fragment))
+        }
+        None => (url, None),
+    }
+}
+
+fn source_position_from_fragment(fragment: &str) -> Option<(u32, u32)> {
+    let fragment = fragment.trim_prefix('L');
+    let fragment = fragment.split_once('-').map_or(fragment, |(start, _)| start);
+    let (line, column) = match fragment.split_once([',', ':', 'C']) {
+        Some((line, column)) => (line, Some(column)),
+        None => (fragment, None),
+    };
+    let line = line.parse::<u32>().ok()?.checked_sub(1)?;
+    let column = column
+        .and_then(|column| column.parse::<u32>().ok())
+        .and_then(|column| column.checked_sub(1))
+        .unwrap_or(0);
+    Some((line, column))
+}
+
+fn join_and_normalize_path(style: PathStyle, left: impl AsRef<Path>, right: impl AsRef<Path>) -> Option<PathBuf> {
+    let joined = style.join(left, right)?;
+    util::paths::normalize_lexically(Path::new(&joined)).ok()
+}
+
+fn resolve_preview_local_path(
+    path: &str,
+    base_directory: Option<&Path>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &App,
+) -> Option<PathBuf> {
+    let style = PathStyle::local();
+    let mut candidates = Vec::new();
+    if util::paths::is_absolute(path, style) {
+        candidates.push(PathBuf::from(path));
+    } else {
+        if let Some(base) = base_directory
+            && let Some(joined) = join_and_normalize_path(style, base, path)
+        {
+            candidates.push(joined);
+        }
+        if let Ok(roots) = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .project()
+                .read(cx)
+                .worktrees(cx)
+                .map(|tree| tree.read(cx).abs_path().to_path_buf())
+                .collect::<Vec<_>>()
+        }) {
+            for root in roots {
+                if let Some(joined) = join_and_normalize_path(style, root, path) {
+                    candidates.push(joined);
+                }
+            }
+        }
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn open_url_or_file(
+    workspace: &WeakEntity<Workspace>,
+    url: &str,
+    base_directory: Option<&Path>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !url.contains("://")
+        && let Some(abs_path) = resolve_preview_local_path(url, base_directory, workspace, cx)
+    {
+        let workspace = workspace.clone();
+        let task = window.spawn(cx, async move |cx| {
+            let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+            let (worktree, relative_path) = project
+                .update(cx, |project, cx| project.find_or_create_worktree(abs_path, false, cx))?
+                .await?;
+            let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id())?;
+            let project_path = ProjectPath {
+                worktree_id,
+                path: relative_path,
+            };
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_path(project_path, None, true, window, cx)
+                })?
+                .await?;
+            anyhow::Ok(())
+        });
+        task.detach_and_notify_err(window, cx);
+    } else {
+        cx.open_url(url);
+    }
+}
+
+fn find_preview_for_buffer(
+    workspace: &Workspace,
+    buffer: &Entity<Buffer>,
+    cx: &App,
+) -> Option<Entity<MarkdownPreviewView>> {
+    workspace
+        .items_of_type::<MarkdownPreviewView>(cx)
+        .find(|view| view.read(cx).mode == MarkdownPreviewMode::Default && view.read(cx).is_previewing(buffer, cx))
+}
+
+fn open_markdown_link_in_preview(
+    path: String,
+    link_target: Option<PreviewLinkTarget>,
+    fallback_url: String,
+    base_directory: Option<PathBuf>,
+    source_view: Option<WeakEntity<MarkdownPreviewView>>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(abs_path) = resolve_preview_local_path(&path, base_directory.as_deref(), workspace, cx) else {
+        open_url_or_file(workspace, &fallback_url, base_directory.as_deref(), window, cx);
+        return;
+    };
+    let workspace = workspace.clone();
+    let task = window.spawn(cx, async move |cx| {
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+        let (worktree, relative_path) = project
+            .update(cx, |project, cx| project.find_or_create_worktree(abs_path, false, cx))?
+            .await
+            .context("resolving Markdown preview link worktree")?;
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id())?;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(
+                    ProjectPath {
+                        worktree_id,
+                        path: relative_path,
+                    },
+                    cx,
+                )
+            })?
+            .await
+            .context("opening Markdown preview link buffer")?;
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            if let Some(source_view) = source_view.as_ref().and_then(|view| view.upgrade())
+                && source_view.read(cx).is_previewing(&buffer, cx)
+            {
+                source_view.update(cx, |view, cx| {
+                    view.navigate_to_link_target(link_target, window, cx);
+                });
+                return;
+            }
+
+            if let Some(existing_view) = find_preview_for_buffer(workspace, &buffer, cx) {
+                workspace.activate_item(&existing_view, true, true, window, cx);
+                existing_view.update(cx, |view, cx| {
+                    view.navigate_to_link_target(link_target, window, cx);
+                });
+                return;
+            }
+
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(workspace.project().clone()), window, cx));
+            let preview = MarkdownPreviewView::create_markdown_view(workspace, editor, window, cx);
+            let pane = source_view
+                .as_ref()
+                .and_then(|view| view.upgrade())
+                .and_then(|view| workspace.pane_for(&view))
+                .unwrap_or_else(|| workspace.active_pane().clone());
+            pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(preview.clone()), true, true, None, window, cx);
+            });
+            preview.update(cx, |view, cx| {
+                view.navigate_to_link_target(link_target, window, cx);
+            });
+        })?;
+        anyhow::Ok(())
+    });
+    task.detach_and_notify_err(window, cx);
+}
+
+fn open_preview_path_with_position(
+    path_with_position: String,
+    fallback_path: String,
+    base_directory: Option<PathBuf>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let parsed = PathWithPosition::parse_str(&path_with_position);
+    let Some(abs_path) =
+        resolve_preview_local_path(&parsed.path.to_string_lossy(), base_directory.as_deref(), workspace, cx)
+    else {
+        open_url_or_file(workspace, &fallback_path, base_directory.as_deref(), window, cx);
+        return;
+    };
+    let workspace = workspace.clone();
+    let task = window.spawn(cx, async move |cx| {
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+        let (worktree, relative_path) = project
+            .update(cx, |project, cx| project.find_or_create_worktree(abs_path, false, cx))?
+            .await?;
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id())?;
+        let project_path = ProjectPath {
+            worktree_id,
+            path: relative_path,
+        };
+        let opened = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(project_path, None, true, window, cx)
+            })?
+            .await?;
+        if let Some(editor) = opened.downcast::<Editor>()
+            && let Some(row) = parsed.row
+        {
+            let row = row.saturating_sub(1);
+            let column = parsed.column.unwrap_or(1).saturating_sub(1);
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    let point = language::Point::new(row, column);
+                    editor.change_selections(
+                        SelectionEffects::scroll(Autoscroll::center()),
+                        window,
+                        cx,
+                        |selections| selections.select_ranges([point..point]),
+                    );
+                })
+                .ok();
+        }
+
+        anyhow::Ok(())
+    });
+    task.detach_and_notify_err(window, cx);
+}
+
+fn resolve_preview_image(
+    dest_url: &str,
+    base_directory: Option<&Path>,
+    workspace_directory: Option<&Path>,
+    project: Option<&Entity<Project>>,
+    source_project_path: Option<&ProjectPath>,
+    client_path_style: PathStyle,
+    cx: &App,
+) -> Option<ImageSource> {
+    if dest_url.starts_with("data:") {
+        return None;
+    }
+
+    if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
+        return Some(ImageSource::Resource(Resource::Uri(SharedUri::from(
+            dest_url.to_string(),
+        ))));
+    }
+
+    let decoded = urlencoding::decode(dest_url)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| dest_url.to_string());
+    let workspace_relative_path = ['/', '\\'].iter().find_map(|prefix| decoded.strip_prefix(*prefix));
+
+    if let (Some(project), Some(source_project_path)) = (project, source_project_path) {
+        let project_path =
+            resolve_project_path_for_preview_image(&decoded, workspace_relative_path, source_project_path, project, cx);
+        if let Some(project_path) = project_path {
+            let is_remote = project
+                .read(cx)
+                .worktree_for_id(project_path.worktree_id, cx)
+                .is_some_and(|worktree| !worktree.read(cx).is_local());
+            if is_remote {
+                return None;
+            }
+
+            let path = project.read(cx).absolute_path(&project_path, cx)?;
+            return path
+                .exists()
+                .then(|| ImageSource::Resource(Resource::Path(Arc::from(path.as_path()))));
+        } else if project.read(cx).is_remote() {
+            return None;
+        }
+    }
+
+    let path = if let (Some(stripped), Some(root)) = (workspace_relative_path, workspace_directory) {
+        // A second leading separator leaves a rooted path, which would replace
+        // the workspace root when joined.
+        if util::paths::is_absolute(stripped, client_path_style) {
+            return None;
+        }
+        join_and_normalize_path(client_path_style, root, stripped)?
+    } else if util::paths::is_absolute(&decoded, client_path_style) {
+        PathBuf::from(decoded)
+    } else {
+        join_and_normalize_path(client_path_style, base_directory?, decoded)?
+    };
+
+    path.exists()
+        .then(|| ImageSource::Resource(Resource::Path(Arc::from(path.as_path()))))
+}
+
+fn resolve_project_path_for_preview_image(
+    decoded_path: &str,
+    workspace_relative_path: Option<&str>,
+    source_project_path: &ProjectPath,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Option<ProjectPath> {
+    let worktree = project.read(cx).worktree_for_id(source_project_path.worktree_id, cx)?;
+    let path_style = worktree.read(cx).path_style();
+
+    if workspace_relative_path.is_none() && util::paths::is_absolute(decoded_path, path_style) {
+        return project
+            .read(cx)
+            .project_path_for_absolute_path(Path::new(decoded_path), cx);
+    }
+
+    let source_directory = source_project_path.path.parent()?;
+    let path = if let Some(workspace_relative_path) = workspace_relative_path {
+        RelPath::new(Path::new(workspace_relative_path), path_style)
+            .ok()?
+            .into_owned()
+    } else {
+        let joined_path = join_and_normalize_path(path_style, source_directory.as_std_path(), decoded_path)?;
+        RelPath::new(&joined_path, path_style).ok()?.into_owned()
+    };
+
+    Some(ProjectPath {
+        worktree_id: source_project_path.worktree_id,
+        path: path.into(),
+    })
 }
 
 impl Focusable for MarkdownPreviewView {
-    fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl EventEmitter<()> for MarkdownPreviewView {}
+impl EventEmitter<MarkdownPreviewEvent> for MarkdownPreviewView {}
+impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
 
 impl Item for MarkdownPreviewView {
-    type Event = ();
+    type Event = MarkdownPreviewEvent;
+
+    fn act_as_type<'a>(
+        &'a self,
+        type_id: TypeId,
+        self_handle: &'a Entity<Self>,
+        _: &'a App,
+    ) -> Option<gpui::AnyEntity> {
+        if type_id == TypeId::of::<Self>() {
+            Some(self_handle.clone().into())
+        } else if type_id == TypeId::of::<Editor>() {
+            self.active_editor.as_ref().map(|state| state.editor.clone().into())
+        } else {
+            None
+        }
+    }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::FileDoc))
     }
 
-    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        self.active_editor
+    fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
+        let preview = self.self_handle.clone();
+        let editor = self
+            .active_editor
             .as_ref()
-            .and_then(|editor_state| {
-                let buffer = editor_state.editor.read(cx).buffer().read(cx);
-                let buffer = buffer.as_singleton()?;
-                let file = buffer.read(cx).file()?;
-                let local_file = file.as_local()?;
-                local_file
-                    .abs_path(cx)
-                    .file_name()
-                    .map(|name| format!("プレビュー: {}", name.to_string_lossy()).into())
+            .map(|editor_state| editor_state.editor.read(cx));
+        let max_title_len = params.max_title_len.unwrap_or(MAX_TAB_TITLE_LEN);
+
+        // Like editor tabs, the title is only the file name, since `tab_content_text` can be a
+        // full path for files outside the project. The directories needed to tell apart files
+        // with the same name are shown in the description.
+        let title = match editor {
+            Some(editor) => format!(
+                "Preview {}",
+                util::truncate_and_trailoff(&editor.title(cx), max_title_len)
+            ),
+            None => "Markdown Preview".to_string(),
+        };
+        let description = editor
+            .zip(params.detail)
+            .and_then(|(editor, detail)| {
+                let full = editor.tab_content_text(detail, cx);
+                let title = editor.title(cx);
+                let directory = full.strip_suffix(title.as_ref()).unwrap_or(full.as_ref());
+                let directory = directory.trim_end_matches(['/', '\\']);
+                (!directory.is_empty()).then(|| directory.to_string())
             })
-            .unwrap_or_else(|| SharedString::from("Markdown プレビュー"))
+            .map(|description| util::truncate_and_trailoff(&description, max_title_len));
+
+        h_flex()
+            .gap_1()
+            .when(!params.selected, |tab| tab.track_focus(&self.focus_handle))
+            .on_action(move |action: &CloseAndReturnToEditor, window, cx| {
+                preview
+                    .update(cx, |preview, cx| {
+                        preview.close_and_return_to_editor(action, window, cx);
+                    })
+                    .ok();
+            })
+            .child(Label::new(title).single_line().color(params.text_color()))
+            .when_some(description, |this, description| {
+                this.child(
+                    Label::new(description)
+                        .single_line()
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .into_any_element()
     }
 
-    fn to_item_events(_event: &Self::Event, _f: impl FnMut(workspace::item::ItemEvent)) {}
+    fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString {
+        self.active_editor
+            .as_ref()
+            .map(|editor_state| {
+                let title = editor_state.editor.read(cx).tab_content_text(detail, cx);
+                format!("Preview {title}").into()
+            })
+            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+    }
+
+    // Save As writes the source file, so suggest its name rather than the tab text, which can be a
+    // full path for files outside the project.
+    fn suggested_filename(&self, cx: &App) -> SharedString {
+        self.active_editor
+            .as_ref()
+            .map(|editor_state| editor_state.editor.read(cx).suggested_filename(cx))
+            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+    }
+
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        self.active_editor.as_ref()?.editor.read(cx).tab_tooltip_text(cx)
+    }
+
+    fn tab_extra_context_menu_actions(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(SharedString, Box<dyn Action>)> {
+        let label = i18n::LocaleRegistry::try_global(cx)
+            .map(|registry| {
+                registry
+                    .translate_or("preview.show_source", "ソースを表示")
+                    .into_owned()
+            })
+            .unwrap_or_else(|| "ソースを表示".to_string());
+        vec![(label.into(), Box::new(CloseAndReturnToEditor))]
+    }
+
+    fn added_to_workspace(&mut self, workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != MarkdownPreviewMode::Default {
+            return;
+        }
+        if let Some(editor) = self.find_canonical_editor(workspace, cx)
+            && self.active_editor.as_ref().is_none_or(|s| s.editor != editor)
+        {
+            self.set_editor(editor, window, cx);
+        }
+    }
+
+    fn can_save(&self, cx: &App) -> bool {
+        self.active_editor
+            .as_ref()
+            .is_some_and(|editor_state| editor_state.editor.read(cx).can_save(cx))
+    }
+
+    fn can_save_as(&self, cx: &App) -> bool {
+        self.active_editor
+            .as_ref()
+            .is_some_and(|editor_state| editor_state.editor.read(cx).can_save_as(cx))
+    }
+
+    fn save(
+        &mut self,
+        options: SaveOptions,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.active_editor
+            .as_ref()
+            .map(|editor_state| {
+                editor_state
+                    .editor
+                    .update(cx, |editor, cx| editor.save(options, project, window, cx))
+            })
+            .unwrap_or_else(|| Task::ready(Ok(())))
+    }
+
+    fn save_as(
+        &mut self,
+        project: Entity<Project>,
+        path: project::ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.active_editor
+            .as_ref()
+            .map(|editor_state| {
+                editor_state
+                    .editor
+                    .update(cx, |editor, cx| editor.save_as(project, path, window, cx))
+            })
+            .unwrap_or_else(|| Task::ready(Ok(())))
+    }
+
+    fn reload(&mut self, _project: Entity<Project>, _window: &mut Window, _cx: &mut Context<Self>) -> Task<Result<()>> {
+        // The preview is not the owner of the source editor's buffer, so force-closing it should not discard editor changes.
+        Task::ready(Ok(()))
+    }
+
+    fn to_item_events(event: &Self::Event, mut f: impl FnMut(workspace::item::ItemEvent)) {
+        match event {
+            MarkdownPreviewEvent::SourceEditorChanged | MarkdownPreviewEvent::SourceFileHandleChanged => {
+                f(workspace::item::ItemEvent::UpdateTab);
+                f(workspace::item::ItemEvent::UpdateBreadcrumbs);
+            }
+        }
+    }
+
+    fn buffer_kind(&self, _cx: &App) -> ItemBufferKind {
+        ItemBufferKind::Singleton
+    }
+
+    fn as_searchable(&self, handle: &Entity<Self>, _: &App) -> Option<Box<dyn SearchableItemHandle>> {
+        Some(Box::new(handle.clone()))
+    }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn clone_on_split(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>>
+    where
+        Self: Sized,
+    {
+        let Some(active_editor) = self.active_editor.as_ref() else {
+            return Task::ready(None);
+        };
+
+        let Some(project) = active_editor.editor.read(cx).project() else {
+            return Task::ready(None);
+        };
+
+        let language_registry = project.read(cx).languages().clone();
+
+        Task::ready(Some(MarkdownPreviewView::new(
+            MarkdownPreviewMode::Default,
+            active_editor.editor.clone(),
+            self.workspace.clone(),
+            language_registry,
+            window,
+            cx,
+        )))
+    }
+
+    fn set_nav_history(&mut self, history: ItemNavHistory, _window: &mut Window, _: &mut Context<Self>) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(nav_history) = self.nav_history.as_mut() {
+            nav_history.push::<()>(None, cx);
+        }
+    }
 }
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let buffer_size = ThemeSettings::get_global(cx).buffer_font_size(cx);
-        let buffer_line_height = ThemeSettings::get_global(cx).buffer_line_height;
-
-        v_flex()
+        let theme = self.resolve_preview_theme(cx);
+        let bg_color = theme.colors().editor_background;
+        let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
+        let hovered_url = self.hovered_url.clone();
+        let settings = *MarkdownPreviewSettings::get_global(cx);
+        let content_width = if self.is_resizing {
+            self.drag_width
+        } else {
+            settings.max_width
+        };
+        let pane_inner_width = self.pane_bounds.map(|bounds| content_viewport_metrics(bounds).1);
+        let display_width = content_width.map(|width| {
+            pane_inner_width
+                .map(|inner_width| width.min(inner_width))
+                .unwrap_or(width)
+        });
+        let indicator_color = theme.colors().text_accent;
+        let markdown_element = self.render_markdown_element(&theme, window, cx);
+        let markdown = self.markdown.clone();
+        let bounds_handle = cx.entity().downgrade();
+        let resize_handle = cx.entity().downgrade();
+        let is_resizing_for_canvas = self.is_resizing;
+        let hovered_edge = self.hovered_resize_edge;
+        let is_resizing = self.is_resizing;
+        let render_handle = |edge: ResizeEdge, cx: &mut Context<Self>| -> AnyElement {
+            let hovered = hovered_edge == Some(edge);
+            let indicator = is_resizing || hovered;
+            let handle_id = match edge {
+                ResizeEdge::Left => "markdown-preview-resize-left",
+                ResizeEdge::Right => "markdown-preview-resize-right",
+            };
+            div()
+                .id(handle_id)
+                .debug_selector(move || handle_id.to_string())
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(RESIZE_HANDLE_WIDTH)
+                .when(edge == ResizeEdge::Left, |this| this.left_0())
+                .when(edge == ResizeEdge::Right, |this| this.right_0())
+                .cursor_ew_resize()
+                .on_hover(cx.listener(move |view, hovered, _window, cx| {
+                    if *hovered {
+                        if view.hovered_resize_edge != Some(edge) {
+                            view.hovered_resize_edge = Some(edge);
+                            cx.notify();
+                        }
+                    } else if view.hovered_resize_edge == Some(edge) {
+                        view.hovered_resize_edge = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event, window, cx| {
+                        view.begin_resize(edge, event, window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .w(px(2.0))
+                        .when(edge == ResizeEdge::Left, |this| this.left_0())
+                        .when(edge == ResizeEdge::Right, |this| this.right_0())
+                        .when(indicator, |this| this.bg(indicator_color))
+                        .when(!indicator, |this| this.opacity(0.0)),
+                )
+                .into_any_element()
+        };
+        div()
             .image_cache(self.image_cache.clone())
             .id("MarkdownPreview")
+            .debug_selector(|| "markdown-preview-root".to_string())
             .key_context("MarkdownPreview")
             .track_focus(&self.focus_handle(cx))
+            .on_hover(cx.listener(|view, hovered, _window, cx| {
+                if !hovered && view.hovered_url.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_up))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_down))
             .on_action(cx.listener(MarkdownPreviewView::scroll_up))
@@ -1268,132 +2005,560 @@ impl Render for MarkdownPreviewView {
             .on_action(cx.listener(MarkdownPreviewView::scroll_down_by_item))
             .on_action(cx.listener(MarkdownPreviewView::scroll_to_top))
             .on_action(cx.listener(MarkdownPreviewView::scroll_to_bottom))
-            .on_action(cx.listener(MarkdownPreviewView::copy))
-            .on_action(cx.listener(MarkdownPreviewView::select_all))
-            .size_full()
-            .bg(cx.theme().colors().editor_background)
-            .p_4()
-            .text_size(buffer_size)
-            .line_height(relative(buffer_line_height.value()))
-            .child(div().flex_grow().child({
-                let selection = self.selection.clone();
-                let rendered_texts = self.rendered_texts.clone();
-                let list_state = self.list_state.clone();
-                let focus_handle = self.focus_handle.clone();
-                let inner = list(
-                    self.list_state.clone(),
-                    cx.processor(|this, ix, window, cx| {
-                        let Some(contents) = &this.contents else {
-                            return div().into_any();
-                        };
-
-                        let mut render_cx =
-                            RenderContext::new(Some(this.workspace.clone()), &this.mermaid_state, window, cx)
-                                .with_text_selection_collector(ix, this.rendered_texts.clone())
-                                .with_fragment_jump_callback(cx.listener(move |this, id: &str, window, cx| {
-                                    this.scroll_to_heading(id, window, cx);
-                                    cx.notify();
-                                }))
-                                .with_checkbox_clicked_callback(cx.listener(
-                                    move |this, e: &CheckboxClickedEvent, window, cx| {
-                                        if let Some(editor) = this.active_editor.as_ref().map(|s| s.editor.clone()) {
-                                            editor.update(cx, |editor, cx| {
-                                                let task_marker = if e.checked() { "[x]" } else { "[ ]" };
-
-                                                editor.edit(
-                                                    [(
-                                                        MultiBufferOffset(e.source_range().start)
-                                                            ..MultiBufferOffset(e.source_range().end),
-                                                        task_marker,
-                                                    )],
-                                                    cx,
-                                                );
-                                            });
-                                            this.parse_markdown_from_active_editor(false, window, cx);
-                                            cx.notify();
-                                        }
-                                    },
-                                ));
-
-                        let block = contents.children.get(ix).unwrap();
-                        let rendered_block = render_markdown_block(block, &mut render_cx, window, cx);
-
-                        let should_apply_padding =
-                            Self::should_apply_padding_between(block, contents.children.get(ix + 1));
-
-                        let selected_block = this.selected_block;
-                        let scaled_rems = render_cx.scaled_rems(1.0);
-                        div()
-                            .id(ix)
-                            .when(should_apply_padding, |this| this.pb(render_cx.scaled_rems(0.75)))
-                            .group("markdown-block")
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                if event.click_count() == 2
-                                    && let Some(source_range) = this
-                                        .contents
-                                        .as_ref()
-                                        .and_then(|c| c.children.get(ix))
-                                        .and_then(|block: &ParsedMarkdownElement| block.source_range())
-                                {
-                                    this.move_cursor_to_block(
-                                        window,
-                                        cx,
-                                        MultiBufferOffset(source_range.start)..MultiBufferOffset(source_range.start),
-                                    );
-                                }
-                            }))
-                            .map(move |container| {
-                                let indicator = div()
-                                    .h_full()
-                                    .w(px(4.0))
-                                    .when(ix == selected_block, |this| this.bg(cx.theme().colors().border))
-                                    .group_hover("markdown-block", |s| {
-                                        if ix == selected_block {
-                                            s
-                                        } else {
-                                            s.bg(cx.theme().colors().border_variant)
-                                        }
-                                    })
-                                    .rounded_xs();
-
-                                container.child(
-                                    div()
-                                        .relative()
-                                        .child(div().pl(scaled_rems).child(rendered_block))
-                                        .child(indicator.absolute().left_0().top_0()),
-                                )
-                            })
-                            .into_any()
-                    }),
-                )
-                .size_full();
-                PreviewSelectionLayer {
-                    inner,
-                    selection,
-                    rendered_texts,
-                    list_state,
-                    focus_handle,
-                }
+            .on_action(cx.listener(MarkdownPreviewView::close_and_return_to_editor))
+            .on_action(cx.listener(MarkdownPreviewView::increase_font_size))
+            .on_action(cx.listener(MarkdownPreviewView::decrease_font_size))
+            .on_action(cx.listener(MarkdownPreviewView::reset_font_size))
+            .on_mouse_move(cx.listener(|view, event, window, cx| {
+                view.update_resize(event, window, cx);
             }))
-            .vertical_scrollbar_for(&self.list_state, window, cx)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _event, window, cx| {
+                    view.finish_resize(window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _event, window, cx| {
+                    view.finish_resize(window, cx);
+                }),
+            )
+            .size_full()
+            .relative()
+            .bg(bg_color)
+            .child(
+                canvas(
+                    move |bounds, _window, cx| {
+                        bounds_handle
+                            .update(cx, |view, cx| {
+                                if view.pane_bounds != Some(bounds) {
+                                    view.pane_bounds = Some(bounds);
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        is_resizing_for_canvas
+                    },
+                    move |_bounds, is_resizing, window, _cx| {
+                        if !is_resizing {
+                            return;
+                        }
+                        let move_handle = resize_handle.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            move_handle
+                                .update(cx, |view, cx| {
+                                    view.update_resize(event, window, cx);
+                                })
+                                .ok();
+                        });
+                        let up_handle = resize_handle;
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                                return;
+                            }
+                            up_handle
+                                .update(cx, |view, cx| {
+                                    view.finish_resize(window, cx);
+                                })
+                                .ok();
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        WithRemSize::new(preview_font_size).size_full().child(
+                            div()
+                                .id("markdown-preview-scroll-container")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll_handle)
+                                .restrict_scroll_to_axis()
+                                .child({
+                                    let content = right_click_menu("markdown-preview-context-menu")
+                                        .trigger(move |_, _, _| markdown_element)
+                                        .menu(move |window, cx| {
+                                            let focus = window.focused(cx);
+                                            let markdown = markdown.read(cx);
+                                            let context_menu_link = markdown.context_menu_link().cloned();
+                                            let selected_text = markdown.context_menu_selected_text().cloned();
+                                            let selected_markdown = markdown.context_menu_selected_markdown().cloned();
+                                            let copy_label = i18n::LocaleRegistry::try_global(cx)
+                                                .map(|registry| {
+                                                    registry.translate_or("preview.copy", "コピー").into_owned()
+                                                })
+                                                .unwrap_or_else(|| "コピー".to_string());
+                                            let copy_md_label = i18n::LocaleRegistry::try_global(cx)
+                                                .map(|registry| {
+                                                    registry
+                                                        .translate_or(
+                                                            "preview.copy_as_markdown",
+                                                            "Markdownとしてコピー",
+                                                        )
+                                                        .into_owned()
+                                                })
+                                                .unwrap_or_else(|| "Markdownとしてコピー".to_string());
+                                            let copy_link_label = i18n::LocaleRegistry::try_global(cx)
+                                                .map(|registry| {
+                                                    registry
+                                                        .translate_or("preview.copy_link", "リンクをコピー")
+                                                        .into_owned()
+                                                })
+                                                .unwrap_or_else(|| "リンクをコピー".to_string());
+                                            ContextMenu::build(window, cx, move |mut menu, _, _cx| {
+                                                if let Some(focus) = focus {
+                                                    menu = menu.context(focus);
+                                                }
+                                                if let Some(text) = selected_text {
+                                                    menu = menu.entry(
+                                                        copy_label,
+                                                        Some(Box::new(markdown::Copy)),
+                                                        move |_, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                text.to_string(),
+                                                            ));
+                                                        },
+                                                    );
+                                                }
+                                                if let Some(text) = selected_markdown {
+                                                    menu = menu.entry(
+                                                        copy_md_label,
+                                                        Some(Box::new(markdown::CopyAsMarkdown)),
+                                                        move |_, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                text.to_string(),
+                                                            ));
+                                                        },
+                                                    );
+                                                }
+                                                if let Some(url) = context_menu_link {
+                                                    menu = menu.entry(copy_link_label, None, move |_, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                                            url.to_string(),
+                                                        ));
+                                                    });
+                                                }
+                                                menu
+                                            })
+                                        });
+                                    div()
+                                        .w_full()
+                                        .pr(SCROLLBAR_RESERVE_WIDTH)
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .when_some(display_width, |this, width| this.w(width).max_w_full())
+                                                .when(display_width.is_none(), |this| this.w_full())
+                                                .px_4()
+                                                .py_4()
+                                                .child(content),
+                                        )
+                                }),
+                        ),
+                    )
+                    .custom_scrollbars(
+                        Scrollbars::for_settings::<EditorSettings>().tracked_scroll_handle(&self.scroll_handle),
+                        window,
+                        cx,
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .pr(SCROLLBAR_RESERVE_WIDTH)
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .when_some(display_width, |this, width| this.w(width).max_w_full())
+                            .when(display_width.is_none(), |this| this.w_full())
+                            .child(render_handle(ResizeEdge::Left, cx))
+                            .child(render_handle(ResizeEdge::Right, cx)),
+                    ),
+            )
+            .when_some(hovered_url, |this, hovered_url| {
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .left_0()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .child(LinkPreview::new_entity(hovered_url.as_ref(), cx)),
+                )
+            })
+    }
+}
+
+impl MarkdownPreviewView {
+    fn begin_resize(&mut self, edge: ResizeEdge, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        cx.stop_propagation();
+        if event.click_count >= 2 {
+            self.reset_width_to_full(cx);
+            return;
+        }
+        self.is_resizing = true;
+        self.resize_has_dragged = false;
+        self.hovered_resize_edge = Some(edge);
+        self.drag_width = MarkdownPreviewSettings::get_global(cx).max_width;
+        cx.notify();
+    }
+
+    fn update_resize(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_resizing {
+            return;
+        }
+        if !event.dragging() {
+            self.finish_resize(window, cx);
+            return;
+        }
+        let bounds = self.pane_bounds.unwrap_or_else(|| window.bounds());
+        let (center_x, inner_width) = content_viewport_metrics(bounds);
+        let width = preview_width_from_pointer(event.position.x, center_x, inner_width);
+        self.resize_has_dragged = true;
+        self.drag_width = snap_preview_width_to_full(width, inner_width);
+        cx.notify();
+    }
+
+    fn finish_resize(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_resizing {
+            return;
+        }
+        self.is_resizing = false;
+        let should_persist = std::mem::take(&mut self.resize_has_dragged);
+        let width = self.drag_width;
+        if should_persist {
+            self.persist_width(width, cx);
+        }
+        cx.notify();
+    }
+
+    fn reset_width_to_full(&mut self, cx: &mut Context<Self>) {
+        self.is_resizing = false;
+        self.resize_has_dragged = false;
+        self.drag_width = None;
+        self.persist_width(None, cx);
+        cx.notify();
+    }
+
+    fn persist_width(&self, width: Option<Pixels>, cx: &mut Context<Self>) {
+        let Ok(fs) = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.app_state().fs.clone())
+        else {
+            return;
+        };
+        let rounded_width = width.map(|width| f32::from(width).round());
+        update_settings_file(
+            fs,
+            cx,
+            Box::new(move |settings, _cx| {
+                let preview = settings.markdown_preview.get_or_insert_default();
+                if let Some(max_width) = rounded_width {
+                    preview.limit_content_width = Some(true);
+                    preview.max_width = Some(settings::PixelSetting(max_width));
+                } else {
+                    preview.limit_content_width = Some(false);
+                }
+            }),
+        );
+    }
+}
+
+impl SearchableItem for MarkdownPreviewView {
+    type Match = Range<usize>;
+
+    fn supported_options(&self) -> SearchOptions {
+        SearchOptions {
+            case: true,
+            word: true,
+            regex: true,
+            replacement: false,
+            selection: false,
+            find_in_results: false,
+        }
+    }
+
+    fn get_matches(&self, _window: &mut Window, cx: &mut App) -> Vec<Self::Match> {
+        self.markdown.read(cx).search_highlights().to_vec()
+    }
+
+    fn clear_matches(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let had_highlights = !self.markdown.read(cx).search_highlights().is_empty();
+        self.markdown.update(cx, |markdown, cx| {
+            markdown.clear_search_highlights(cx);
+        });
+        if had_highlights {
+            cx.emit(SearchEvent::MatchesInvalidated);
+        }
+    }
+
+    fn update_matches(
+        &mut self,
+        matches: &[Self::Match],
+        active_match_index: Option<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        debug_assert!(
+            matches
+                .windows(2)
+                .all(|ranges| (ranges[0].start, ranges[0].end) <= (ranges[1].start, ranges[1].end))
+        );
+        let old_highlights = self.markdown.read(cx).search_highlights();
+        let changed = old_highlights != matches;
+        self.markdown.update(cx, |markdown, cx| {
+            markdown.set_search_highlights(matches.to_vec(), active_match_index, cx);
+        });
+        if changed {
+            cx.emit(SearchEvent::MatchesInvalidated);
+        }
+    }
+
+    fn query_suggestion(&mut self, _ignore_settings: bool, _window: &mut Window, cx: &mut Context<Self>) -> String {
+        self.markdown.read(cx).selected_source().unwrap_or_default().to_string()
+    }
+
+    fn activate_match(&mut self, index: usize, matches: &[Self::Match], _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(match_range) = matches.get(index) {
+            let start = match_range.start;
+            self.markdown.update(cx, |markdown, cx| {
+                markdown.set_active_search_highlight(Some(index), cx);
+                markdown.request_autoscroll_to_source_index(start, cx);
+            });
+        }
+    }
+
+    fn select_matches(&mut self, _matches: &[Self::Match], _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn replace(&mut self, _: &Self::Match, _: &SearchQuery, _window: &mut Window, _: &mut Context<Self>) {}
+
+    fn find_matches(
+        &mut self,
+        query: Arc<SearchQuery>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<Self::Match>> {
+        let markdown = self.markdown.read(cx);
+        let source = markdown.source().to_string();
+        let non_rendered_ranges = markdown.non_rendered_source_ranges();
+        let buffer = cx.new(|cx| Buffer::local(source, cx));
+        let snapshot = buffer.read(cx).snapshot();
+        cx.background_spawn(async move {
+            let matches = query.search(&snapshot, None).await;
+            filter_non_rendered_matches(matches, &non_rendered_ranges)
+        })
+    }
+
+    fn active_match_index(
+        &mut self,
+        direction: Direction,
+        matches: &[Self::Match],
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if matches.is_empty() {
+            return None;
+        }
+
+        let markdown = self.markdown.read(cx);
+        let current_source_index = markdown
+            .active_search_highlight()
+            .and_then(|i| markdown.search_highlights().get(i))
+            .map(|m| m.start)
+            .or(self.active_source_index)
+            .unwrap_or(0);
+
+        match direction {
+            Direction::Next => matches.iter().position(|m| m.start >= current_source_index).or(Some(0)),
+            Direction::Prev => matches
+                .iter()
+                .rposition(|m| m.start <= current_source_index)
+                .or(Some(matches.len().saturating_sub(1))),
+        }
+    }
+}
+
+impl SerializableItem for MarkdownPreviewView {
+    fn serialized_item_kind() -> &'static str {
+        "MarkdownPreviewView"
+    }
+
+    fn deserialize(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        window.spawn(cx, async move |cx| {
+            let (abs_path, mode_value) = persistence::MARKDOWN_PREVIEW_DB
+                .get_preview(item_id, workspace_id)?
+                .context("No markdown preview entry found")?;
+            let mode = MarkdownPreviewMode::from_db(mode_value);
+
+            let (worktree, relative_path) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(abs_path.clone(), false, cx)
+                })?
+                .await
+                .context("Path not found")?;
+            let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id())?;
+
+            let project_path = ProjectPath {
+                worktree_id,
+                path: relative_path,
+            };
+
+            let buffer = project
+                .update(cx, |project, cx| project.open_buffer(project_path, cx))?
+                .await?;
+
+            cx.update(|window, cx| {
+                let language_registry = project.read(cx).languages().clone();
+                let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+                MarkdownPreviewView::new(mode, editor, workspace, language_registry, window, cx)
+            })
+        })
+    }
+
+    fn cleanup(
+        workspace_id: WorkspaceId,
+        alive_items: Vec<ItemId>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        delete_unloaded_items(
+            alive_items,
+            workspace_id,
+            "markdown_previews",
+            &persistence::MARKDOWN_PREVIEW_DB,
+            cx,
+        )
+    }
+
+    fn serialize(
+        &mut self,
+        workspace: &mut Workspace,
+        item_id: ItemId,
+        _closing: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let workspace_id = workspace.database_id()?;
+        let editor = self.active_editor.as_ref()?.editor.clone();
+        let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+        let file = buffer.read(cx).file()?;
+        let worktree_id = file.worktree_id(cx);
+        let abs_path = workspace
+            .project()
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)?
+            .read(cx)
+            .absolutize(file.path());
+        let mode = self.mode.to_db();
+        Some(cx.background_spawn(async move {
+            persistence::MARKDOWN_PREVIEW_DB
+                .save_preview(item_id, workspace_id, abs_path, mode)
+                .await
+        }))
+    }
+
+    fn should_serialize(&self, event: &Self::Event) -> bool {
+        matches!(
+            event,
+            MarkdownPreviewEvent::SourceEditorChanged | MarkdownPreviewEvent::SourceFileHandleChanged
+        )
+    }
+}
+
+mod persistence {
+    use std::path::PathBuf;
+
+    use db::{
+        query,
+        sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
+        sqlez_macros::sql,
+    };
+    use workspace::{ItemId, WorkspaceDb, WorkspaceId};
+
+    pub struct MarkdownPreviewDb(ThreadSafeConnection);
+
+    impl Domain for MarkdownPreviewDb {
+        const NAME: &str = stringify!(MarkdownPreviewDb);
+
+        const MIGRATIONS: &[&str] = &[sql!(
+            CREATE TABLE markdown_previews (
+                workspace_id INTEGER,
+                item_id INTEGER,
+                abs_path BLOB,
+                mode INTEGER NOT NULL DEFAULT 0,
+
+                PRIMARY KEY(workspace_id, item_id),
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE
+            ) STRICT;
+        )];
+    }
+
+    db::static_connection!(MARKDOWN_PREVIEW_DB, MarkdownPreviewDb, [WorkspaceDb]);
+
+    impl MarkdownPreviewDb {
+        query! {
+            pub async fn save_preview(
+                item_id: ItemId,
+                workspace_id: WorkspaceId,
+                abs_path: PathBuf,
+                mode: i64
+            ) -> Result<()> {
+                INSERT OR REPLACE INTO markdown_previews(item_id, workspace_id, abs_path, mode)
+                VALUES (?, ?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn get_preview(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(PathBuf, i64)>> {
+                SELECT abs_path, mode
+                FROM markdown_previews
+                WHERE item_id = ? AND workspace_id = ?
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{
-        ListAlignment, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollWheelEvent,
-        TestAppContext, VisualTestContext, point, px, size,
-    };
+    use gpui::{Modifiers, Point, TestAppContext, UpdateGlobal as _, VisualTestContext, point, px, size};
+    use language::Buffer;
+    use project::Project;
     use settings::SettingsStore;
-    use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
+    use workspace::Workspace;
 
-    const PREVIEW_WIDTH: f32 = 800.;
-    const PREVIEW_HEIGHT: f32 = 400.;
-    const ITEM_HEIGHT: f32 = 100.;
-    const ITEM_COUNT: usize = 40;
+    const PREVIEW_WIDTH: f32 = 1000.0;
+    const PREVIEW_HEIGHT: f32 = 600.0;
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1403,425 +2568,42 @@ mod tests {
         });
     }
 
-    #[derive(Clone)]
-    struct RenderedItems {
-        indices: Rc<RefCell<Vec<usize>>>,
-        render_count: Rc<Cell<usize>>,
-    }
-
-    impl RenderedItems {
-        fn new() -> Self {
-            Self {
-                indices: Rc::new(RefCell::new(Vec::new())),
-                render_count: Rc::new(Cell::new(0)),
-            }
-        }
-
-        fn begin_render(&self) {
-            self.indices.borrow_mut().clear();
-            self.render_count.set(self.render_count.get() + 1);
-        }
-
-        fn record(&self, ix: usize) {
-            self.indices.borrow_mut().push(ix);
-        }
-
-        fn indices(&self) -> Vec<usize> {
-            self.indices.borrow().clone()
-        }
-
-        fn render_count(&self) -> usize {
-            self.render_count.get()
-        }
-    }
-
-    struct TestMarkdownPreviewLayout {
-        list_state: ListState,
-        rendered_items: RenderedItems,
-        table: Option<Rc<ParsedMarkdown>>,
-    }
-
-    impl Render for TestMarkdownPreviewLayout {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            // Mirrors MarkdownPreviewView::render's container layout.
-            self.rendered_items.begin_render();
-            let rendered_items = self.rendered_items.clone();
-            let table = self.table.clone();
-            v_flex()
-                .id("MarkdownPreview")
-                .size_full()
-                .p_4()
-                .child(div().flex_grow().map(|this| {
-                    this.child(
-                        list(self.list_state.clone(), move |ix, window, cx| {
-                            rendered_items.record(ix);
-                            if ix == 0
-                                && let Some(table) = table.as_ref()
-                            {
-                                let mermaid_state = MermaidState::default();
-                                let mut render_cx = RenderContext::new(None, &mermaid_state, window, cx);
-                                div()
-                                    .id(ix)
-                                    .child(div().relative().child(
-                                        div().pl(render_cx.scaled_rems(1.0)).child(render_markdown_block(
-                                            &table.children[0],
-                                            &mut render_cx,
-                                            window,
-                                            cx,
-                                        )),
-                                    ))
-                                    .into_any()
-                            } else {
-                                div().h(px(ITEM_HEIGHT)).w_full().into_any()
-                            }
-                        })
-                        .size_full(),
-                    )
-                }))
-                .vertical_scrollbar_for(&self.list_state, window, cx)
-        }
-    }
-
-    fn run_layout_test(cx: &mut TestAppContext, test: impl FnOnce(&mut VisualTestContext, ListState, RenderedItems)) {
-        init_test(cx);
-        let state = ListState::new(ITEM_COUNT, ListAlignment::Top, px(1000.));
-        let rendered_items = RenderedItems::new();
-        let state_for_view = state.clone();
-        let rendered_items_for_view = rendered_items.clone();
-        let (_view, cx) = cx.add_window_view(move |_, _| TestMarkdownPreviewLayout {
-            list_state: state_for_view,
-            rendered_items: rendered_items_for_view,
-            table: None,
-        });
-        cx.simulate_resize(size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)));
-        cx.run_until_parked();
-        test(cx, state, rendered_items);
-    }
-
-    fn wide_table_markdown() -> String {
-        let column_count = 100;
-        let row_count = 2;
-        let mut markdown = String::new();
-        for col in 0..column_count {
-            markdown.push_str(&format!(
-                "| WideTableColumnHeader{col:02}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "
-            ));
-        }
-        markdown.push_str("|\n");
-        for _ in 0..column_count {
-            markdown.push_str("| --- ");
-        }
-        markdown.push_str("|\n");
-        for row in 0..row_count {
-            for col in 0..column_count {
-                markdown.push_str(&format!("| Cell{row:02}Col{col:02}BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "));
-            }
-            markdown.push_str("|\n");
-        }
-        markdown
-    }
-
-    #[gpui::test]
-    fn test_preview_layout_viewport_and_scroll_range(cx: &mut TestAppContext) {
-        run_layout_test(cx, |_cx, state, rendered_items| {
-            let viewport = state.viewport_bounds();
-            assert!(
-                viewport.size.height > px(0.),
-                "expected positive list viewport height, got {:?}",
-                viewport
-            );
-            assert!(
-                viewport.size.height <= px(PREVIEW_HEIGHT),
-                "expected list viewport height to be bounded by the {}px preview viewport, got {:?}",
-                PREVIEW_HEIGHT,
-                viewport
-            );
-            assert!(
-                state.max_offset_for_scrollbar().height > px(0.),
-                "expected scrollable content, got max offset {:?}",
-                state.max_offset_for_scrollbar()
-            );
-            let rendered = rendered_items.indices();
-            assert!(
-                rendered.contains(&0),
-                "expected the initial frame to render the first item, got {rendered:?}"
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn test_preview_scroll_wheel_lines_with_smooth_scroll_disabled(cx: &mut TestAppContext) {
-        run_layout_test(cx, |cx, state, rendered_items| {
-            assert!(state.max_offset_for_scrollbar().height > px(0.));
-            assert_eq!(state.logical_scroll_top().item_ix, 0);
-
-            let position = point(px(100.), px(100.));
-            cx.simulate_mouse_move(position, None, Modifiers::default());
-            cx.run_until_parked();
-            let render_count_before = rendered_items.render_count();
-
-            cx.simulate_event(ScrollWheelEvent {
-                position,
-                delta: ScrollDelta::Lines(point(0., -3.)),
-                ..Default::default()
-            });
-            cx.run_until_parked();
-
-            let offset = state.logical_scroll_top();
-            assert!(
-                offset.item_ix > 0 || offset.offset_in_item > px(0.),
-                "expected list to scroll down, got {offset:?}"
-            );
-            assert!(
-                state.scroll_px_offset_for_scrollbar().y < px(0.),
-                "expected scrollbar offset to move down, got {:?}",
-                state.scroll_px_offset_for_scrollbar()
-            );
-            assert!(
-                rendered_items.render_count() > render_count_before,
-                "expected the real window to automatically redraw after wheel scrolling"
-            );
-            let rendered = rendered_items.indices();
-            assert!(!rendered.is_empty(), "expected the redrawn view to render list items");
-        });
-    }
-
-    #[gpui::test]
-    fn test_preview_scroll_wheel_pixels(cx: &mut TestAppContext) {
-        run_layout_test(cx, |cx, state, rendered_items| {
-            assert!(state.max_offset_for_scrollbar().height > px(0.));
-            assert_eq!(state.logical_scroll_top().item_ix, 0);
-
-            let position = point(px(100.), px(100.));
-            cx.simulate_mouse_move(position, None, Modifiers::default());
-            cx.run_until_parked();
-            let render_count_before = rendered_items.render_count();
-
-            cx.simulate_event(ScrollWheelEvent {
-                position,
-                delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
-                ..Default::default()
-            });
-            cx.run_until_parked();
-
-            let offset = state.logical_scroll_top();
-            assert!(
-                offset.item_ix > 0 || offset.offset_in_item > px(0.),
-                "expected list to scroll down, got {offset:?}"
-            );
-            assert!(
-                state.scroll_px_offset_for_scrollbar().y < px(0.),
-                "expected scrollbar offset to move down, got {:?}",
-                state.scroll_px_offset_for_scrollbar()
-            );
-            assert!(
-                rendered_items.render_count() > render_count_before,
-                "expected the real window to automatically redraw after precise scroll"
-            );
-            assert!(
-                !rendered_items.indices().is_empty(),
-                "expected the redrawn view to render list items"
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn test_preview_scrollbar_thumb_drag(cx: &mut TestAppContext) {
-        run_layout_test(cx, |cx, state, rendered_items| {
-            assert!(state.viewport_bounds().size.height <= px(PREVIEW_HEIGHT));
-            assert!(state.max_offset_for_scrollbar().height > px(0.));
-            assert_eq!(state.logical_scroll_top().item_ix, 0);
-            assert!(
-                rendered_items.indices().contains(&0),
-                "expected the first item to be rendered initially"
-            );
-
-            let thumb_x = px(PREVIEW_WIDTH - 8.);
-            let drag_start = point(thumb_x, px(30.));
-            let drag_end = point(thumb_x, px(300.));
-            let modifiers = Modifiers::default();
-
-            cx.simulate_mouse_move(drag_start, None, modifiers);
-            cx.run_until_parked();
-            cx.simulate_mouse_down(drag_start, MouseButton::Left, modifiers);
-            cx.run_until_parked();
-            let render_count_before_drag = rendered_items.render_count();
-            cx.simulate_mouse_move(drag_end, MouseButton::Left, modifiers);
-            cx.run_until_parked();
-            cx.simulate_mouse_up(drag_end, MouseButton::Left, modifiers);
-            cx.run_until_parked();
-
-            let offset = state.logical_scroll_top();
-            assert!(
-                offset.item_ix > 0 || offset.offset_in_item > px(0.),
-                "expected scrollbar drag to scroll the list down, got {offset:?}"
-            );
-            let dragged_offset = state.scroll_px_offset_for_scrollbar();
-            assert!(
-                dragged_offset.y < px(0.),
-                "expected scrollbar offset to move down after drag, got {dragged_offset:?}"
-            );
-
-            // No manual draw: the real window lifecycle must redraw on its own.
-            assert!(
-                rendered_items.render_count() > render_count_before_drag,
-                "expected the real window to automatically redraw the preview during scrollbar drag"
-            );
-            let rendered = rendered_items.indices();
-            let expected_item_ix = offset.item_ix;
-            assert!(
-                expected_item_ix > 0,
-                "expected the drag to move past the first item, got {offset:?}"
-            );
-            assert!(
-                rendered.contains(&expected_item_ix),
-                "expected rendered items {rendered:?} to include the scrolled-to item {expected_item_ix}"
-            );
-            assert!(
-                !rendered.contains(&0),
-                "expected the first item to be scrolled out of the rendered range after dragging, got {rendered:?}"
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_markdown_table_vertical_wheel_scrolls_preview_not_table(cx: &mut TestAppContext) {
-        init_test(cx);
-        let parsed = Rc::new(parse_markdown(&wide_table_markdown(), None, None).await);
-        assert!(
-            matches!(parsed.children.first(), Some(ParsedMarkdownElement::Table(_))),
-            "expected the test markdown to parse as a table"
-        );
-
-        let state = ListState::new(ITEM_COUNT, ListAlignment::Top, px(1000.));
-        let state_for_view = state.clone();
-        let (_view, cx) = cx.add_window_view(move |_, _| TestMarkdownPreviewLayout {
-            list_state: state_for_view,
-            rendered_items: RenderedItems::new(),
-            table: Some(parsed),
-        });
-        cx.simulate_resize(size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)));
-        cx.run_until_parked();
-
-        let first_cell_before = cx
-            .debug_bounds("markdown-table-first-cell")
-            .expect("expected the table's first cell to be rendered");
-        let table_position = point(
-            first_cell_before.origin.x + px(100.),
-            first_cell_before.origin.y + px(200.),
-        );
-        cx.simulate_mouse_move(table_position, None, Modifiers::default());
-        cx.run_until_parked();
-
-        cx.simulate_event(ScrollWheelEvent {
-            position: table_position,
-            delta: ScrollDelta::Lines(point(0., -3.)),
-            ..Default::default()
-        });
-        cx.run_until_parked();
-
-        let offset = state.logical_scroll_top();
-        assert!(
-            offset.item_ix > 0 || offset.offset_in_item > px(0.),
-            "expected vertical wheel over the table to scroll the outer preview list, got {offset:?}"
-        );
-        let first_cell_after_vertical = cx
-            .debug_bounds("markdown-table-first-cell")
-            .expect("expected the table's first cell to stay rendered");
-        assert_eq!(
-            first_cell_after_vertical.origin.x, first_cell_before.origin.x,
-            "expected vertical wheel over the table not to scroll the table horizontally"
-        );
-
-        cx.simulate_event(ScrollWheelEvent {
-            position: table_position,
-            delta: ScrollDelta::Pixels(point(px(-50.), px(0.))),
-            ..Default::default()
-        });
-        cx.run_until_parked();
-
-        let first_cell_after_horizontal = cx
-            .debug_bounds("markdown-table-first-cell")
-            .expect("expected the table's first cell to stay rendered");
-        assert!(
-            first_cell_after_horizontal.origin.x < first_cell_before.origin.x,
-            "expected horizontal wheel over the table to scroll it horizontally, before={first_cell_before:?}, after={first_cell_after_horizontal:?}"
-        );
-    }
-
-    fn markdown_language() -> Arc<language::Language> {
-        Arc::new(language::Language::new(
-            language::LanguageConfig {
-                name: "Markdown".into(),
-                ..Default::default()
-            },
-            None,
-        ))
-    }
-
-    fn rust_language() -> Arc<language::Language> {
-        Arc::new(language::Language::new(
-            language::LanguageConfig {
-                name: "Rust".into(),
-                matcher: language::LanguageMatcher {
-                    path_suffixes: vec!["rs".into()],
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            None,
-        ))
-    }
-
-    fn markdown_with_paragraphs(count: usize) -> String {
-        let mut markdown = String::new();
-        for i in 0..count {
-            markdown.push_str(&format!(
-                "# Heading {i}\n\nParagraph {i} with enough text to render a block.\n\n"
-            ));
-        }
-        markdown
-    }
-
-    fn has_code_block_highlights(parsed: &ParsedMarkdown) -> bool {
-        parsed.children.iter().any(|element| {
-            matches!(
-                element,
-                ParsedMarkdownElement::CodeBlock(code_block) if code_block.highlights.is_some()
-            )
-        })
-    }
-
     struct PreviewHost {
         preview: Entity<MarkdownPreviewView>,
     }
 
     impl Render for PreviewHost {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            self.preview.clone().into_any_element()
+            v_flex().size_full().child(self.preview.clone())
         }
     }
 
-    async fn build_preview_view(
+    async fn build_preview(
         cx: &mut TestAppContext,
         markdown: &str,
-        language_registry: Arc<LanguageRegistry>,
-    ) -> (Entity<MarkdownPreviewView>, VisualTestContext) {
+    ) -> (
+        Entity<MarkdownPreviewView>,
+        VisualTestContext,
+        Entity<Project>,
+        Entity<Workspace>,
+    ) {
+        init_test(cx);
         let fs = fs::FakeFs::new(cx.executor());
-        let project = project::Project::test(fs, [], cx).await;
-        let window = cx.add_window(|window, cx| Workspace::test_new(project, window, cx));
+        let project = Project::test(fs, [], cx).await;
+        let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
         let mut visual = VisualTestContext::from_window(*window, cx);
         let workspace = window.root(&mut visual).unwrap();
-        let buffer = visual.update(|_, cx| {
-            cx.new(|cx| language::Buffer::local(markdown.to_string(), cx).with_language(markdown_language(), cx))
+        let buffer = visual.update(|_, cx| cx.new(|cx| Buffer::local(markdown.to_string(), cx)));
+        let editor = window.build_entity(&mut visual, |window, cx| {
+            Editor::for_buffer(buffer, Some(project.clone()), window, cx)
         });
-        let editor = window.build_entity(&mut visual, |window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let languages = project.read_with(&visual.cx, |project, _| project.languages().clone());
         let preview = workspace.update_in(&mut visual, |workspace, window, cx| {
             MarkdownPreviewView::new(
                 MarkdownPreviewMode::Default,
                 editor.clone(),
                 workspace.weak_handle(),
-                language_registry,
+                languages,
                 window,
                 cx,
             )
@@ -1831,680 +2613,356 @@ mod tests {
                 preview: preview.clone(),
             });
         });
-        (preview, visual)
+        (preview, visual, project, workspace)
     }
 
-    #[gpui::test]
-    async fn test_sync_initial_preview_populates_list_and_scrolls_on_frame_zero(cx: &mut TestAppContext) {
-        init_test(cx);
-        let markdown = markdown_with_paragraphs(30);
-        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
-        let (preview, mut visual) = build_preview_view(cx, &markdown, language_registry).await;
-
-        let (has_contents, item_count, has_parsing_task) = preview.read_with(&visual, |view, _| {
-            (
-                view.contents.is_some(),
-                view.list_state.item_count(),
-                view.parsing_markdown_task.is_some(),
-            )
-        });
-        assert!(has_contents, "expected contents to be populated synchronously");
-        assert!(
-            item_count > 0,
-            "expected list items to be populated synchronously, got {item_count}"
-        );
-        assert!(
-            !has_parsing_task,
-            "expected plain markdown not to spawn a background parse task"
-        );
-
-        visual.draw(
-            point(px(0.), px(0.)),
-            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
-            |_, _| preview.clone().into_any_element(),
-        );
-
-        let (initial_offset, max_offset) = preview.read_with(&visual, |view, _| {
-            (
-                view.list_state.logical_scroll_top(),
-                view.list_state.max_offset_for_scrollbar(),
-            )
-        });
-        assert!(
-            max_offset.height > px(0.),
-            "expected scrollable content on frame 0, got max offset {max_offset:?}"
-        );
-        assert_eq!(initial_offset.item_ix, 0);
-        assert_eq!(initial_offset.offset_in_item, px(0.));
-
-        let position = point(px(100.), px(100.));
-        visual.simulate_mouse_move(position, None, Modifiers::default());
-        visual.simulate_event(ScrollWheelEvent {
-            position,
-            delta: ScrollDelta::Lines(point(0., -3.)),
-            ..Default::default()
-        });
-
-        let offset = preview.read_with(&visual, |view, _| view.list_state.logical_scroll_top());
-        assert!(
-            offset.item_ix > 0 || offset.offset_in_item > px(0.),
-            "expected an immediate frame-0 wheel event to scroll the preview, got {offset:?}"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_highlight_only_update_does_not_drop_scroll_wheel_event(cx: &mut TestAppContext) {
-        init_test(cx);
-        let mut markdown = markdown_with_paragraphs(30);
-        markdown.push_str("```rust\nfn main() {}\n```\n");
-        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
-        language_registry.add(rust_language());
-        let (preview, mut visual) = build_preview_view(cx, &markdown, language_registry).await;
-
-        let (has_contents, has_parsing_task, initial_highlights) = preview.read_with(&visual, |view, _| {
-            (
-                view.contents.is_some(),
-                view.parsing_markdown_task.is_some(),
-                view.contents.as_ref().is_some_and(has_code_block_highlights),
-            )
-        });
-        assert!(has_contents, "expected contents to be populated synchronously");
-        assert!(
-            has_parsing_task,
-            "expected a background parse task for highlighted code blocks"
-        );
-        assert!(
-            !initial_highlights,
-            "expected initial sync contents to omit syntax highlights"
-        );
-
-        visual.draw(
-            point(px(0.), px(0.)),
-            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
-            |_, _| preview.clone().into_any_element(),
-        );
-
-        let position = point(px(100.), px(100.));
-        // Moving the mouse runs the pending background executor, completing the
-        // highlight-only refresh before the next paint.
-        visual.simulate_mouse_move(position, None, Modifiers::default());
-
-        let (has_parsing_task, highlighted, offset_before) = preview.read_with(&visual, |view, _| {
-            (
-                view.parsing_markdown_task.is_some(),
-                view.contents.as_ref().is_some_and(has_code_block_highlights),
-                view.list_state.logical_scroll_top(),
-            )
-        });
-        assert!(!has_parsing_task, "expected the background highlight parse to finish");
-        assert!(
-            highlighted,
-            "expected the highlight-only update to replace the contents"
-        );
-        assert_eq!(offset_before.item_ix, 0);
-        assert_eq!(offset_before.offset_in_item, px(0.));
-
-        visual.simulate_event(ScrollWheelEvent {
-            position,
-            delta: ScrollDelta::Lines(point(0., -3.)),
-            ..Default::default()
-        });
-
-        let offset_after = preview.read_with(&visual, |view, _| view.list_state.logical_scroll_top());
-        assert!(
-            offset_after.item_ix > 0 || offset_after.offset_in_item > px(0.),
-            "expected a highlight-only refresh not to drop the next wheel event before paint, got {offset_after:?}"
-        );
-    }
-
-    fn focus_preview(preview: &Entity<MarkdownPreviewView>, visual: &mut VisualTestContext) {
-        let focus_handle = preview.read_with(visual, |view, _| view.focus_handle.clone());
-        visual.update(|window, cx| {
-            window.focus(&focus_handle, cx);
-        });
-        visual.run_until_parked();
-    }
-
-    fn selection_markdown() -> &'static str {
-        "# 見出しタイトル\n\nこんにちは世界 with ASCII words\n\n```\nfn main() { println!(\"hello\"); }\n```\n\n| ColA | ColB |\n| --- | --- |\n| CellX | CellY |\n"
-    }
-
-    fn segment_text(
+    fn with_pane_bounds<R>(
         preview: &Entity<MarkdownPreviewView>,
-        visual: &VisualTestContext,
-        block_ix: usize,
-        segment_ix: usize,
-    ) -> String {
-        preview.read_with(visual, |view, _| {
-            let block = &view.contents.as_ref().expect("expected contents to be parsed").children[block_ix];
-            extract_block_text_segments(block)[segment_ix].clone()
+        visual: &mut VisualTestContext,
+        f: impl FnOnce(&mut MarkdownPreviewView, &mut Window, &mut Context<MarkdownPreviewView>) -> R,
+    ) -> R {
+        preview.update_in(visual, |view, window, cx| {
+            view.pane_bounds = Some(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
+            ));
+            f(view, window, cx)
         })
     }
 
-    fn segment_position(
-        preview: &Entity<MarkdownPreviewView>,
-        visual: &VisualTestContext,
-        block_ix: usize,
-        segment_ix: usize,
-        byte_offset: usize,
-    ) -> gpui::Point<Pixels> {
-        preview.read_with(visual, |view, _| {
-            let segments = view.rendered_texts.borrow();
-            let segment = segments
-                .iter()
-                .find(|segment| segment.block_ix == block_ix && segment.segment_ix == segment_ix)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "expected rendered segment block {block_ix} segment {segment_ix} to be visible, rendered={:?}",
-                        segments
-                            .iter()
-                            .map(|segment| (segment.block_ix, segment.segment_ix))
-                            .collect::<Vec<_>>()
-                    )
-                });
-            let position = segment
-                .layout
-                .position_for_index(byte_offset)
-                .unwrap_or_else(|| panic!("expected position for offset {byte_offset}"));
-            point(position.x, position.y + segment.layout.line_height() / 2.)
-        })
-    }
-
-    fn segment_position_to_right_of_line(
-        preview: &Entity<MarkdownPreviewView>,
-        visual: &VisualTestContext,
-        block_ix: usize,
-        segment_ix: usize,
-        byte_offset: usize,
-    ) -> gpui::Point<Pixels> {
-        preview.read_with(visual, |view, _| {
-            let segments = view.rendered_texts.borrow();
-            let segment = segments
-                .iter()
-                .find(|segment| segment.block_ix == block_ix && segment.segment_ix == segment_ix)
-                .expect("expected rendered segment to be visible");
-            let position = segment
-                .layout
-                .position_for_index(byte_offset)
-                .unwrap_or_else(|| panic!("expected position for offset {byte_offset}"));
-            let bounds = segment.layout.bounds();
-            point(bounds.right() - px(1.), position.y + segment.layout.line_height() / 2.)
-        })
-    }
-
-    fn drag_select(visual: &mut VisualTestContext, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) {
-        visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
-        visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
-        visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
-    }
-
-    async fn render_selection_preview(
-        cx: &mut TestAppContext,
-        markdown: &str,
-    ) -> (Entity<MarkdownPreviewView>, VisualTestContext) {
-        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
-        let (preview, mut visual) = build_preview_view(cx, markdown, language_registry).await;
-        visual.draw(
-            point(px(0.), px(0.)),
-            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
-            |_, _| preview.clone().into_any_element(),
-        );
-        visual.run_until_parked();
-        (preview, visual)
-    }
-
-    #[gpui::test]
-    async fn test_drag_selection_copies_ascii_and_japanese_text(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
-        let paragraph = segment_text(&preview, &visual, 1, 0);
-        assert_eq!(paragraph, "こんにちは世界 with ASCII words");
-
-        let japanese = "こんにちは";
-        let japanese_start = paragraph.find(japanese).unwrap();
-        let japanese_end = japanese_start + japanese.len();
-        let from = segment_position(&preview, &visual, 1, 0, japanese_start);
-        let to = segment_position(&preview, &visual, 1, 0, japanese_end);
-        drag_select(&mut visual, from, to);
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(japanese),
-            "expected multibyte Japanese drag selection to copy exact characters"
-        );
-
-        let ascii = "ASCII";
-        let ascii_start = paragraph.find(ascii).unwrap();
-        let ascii_end = ascii_start + ascii.len();
-        let from = segment_position(&preview, &visual, 1, 0, ascii_start);
-        let to = segment_position(&preview, &visual, 1, 0, ascii_end);
-        drag_select(&mut visual, from, to);
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(ascii),
-            "expected ASCII drag selection to copy exact word"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_drag_selection_copies_code_block_text(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
-        let code = segment_text(&preview, &visual, 2, 0);
-        assert_eq!(code, "fn main() { println!(\"hello\"); }");
-
-        let snippet = "println!";
-        let start = code.find(snippet).unwrap();
-        let end = start + snippet.len();
-        let from = segment_position(&preview, &visual, 2, 0, start);
-        let to = segment_position(&preview, &visual, 2, 0, end);
-        drag_select(&mut visual, from, to);
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(snippet),
-            "expected drag selection inside code block to copy the exact snippet"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_multi_block_drag_selection_copies_both_blocks(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
-        let heading = segment_text(&preview, &visual, 0, 0);
-        assert_eq!(heading, "見出しタイトル");
-        let paragraph = segment_text(&preview, &visual, 1, 0);
-        let japanese = "こんにちは世界";
-        let end_offset = paragraph.find(japanese).unwrap() + japanese.len();
-
-        let from = segment_position(&preview, &visual, 0, 0, 0);
-        let to = segment_position(&preview, &visual, 1, 0, end_offset);
-        drag_select(&mut visual, from, to);
-        visual.dispatch_action(markdown::Copy);
-
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some("見出しタイトル\n\nこんにちは世界"),
-            "expected multi-block drag selection to join heading and paragraph with a blank line"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_double_click_selects_japanese_word_and_copies(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
-        let position = segment_position(&preview, &visual, 1, 0, 12);
-        visual.simulate_event(MouseDownEvent {
+    fn mouse_down(position: Point<Pixels>, click_count: usize) -> MouseDownEvent {
+        MouseDownEvent {
             position,
             modifiers: Modifiers::default(),
             button: MouseButton::Left,
-            click_count: 2,
+            click_count,
             first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 2,
-        });
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some("こんにちは世界"),
-            "expected double click in Japanese text to select a UTF-8 safe word"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_triple_click_selects_entire_segment_and_copies(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (preview, mut visual) = render_selection_preview(cx, selection_markdown()).await;
-        let paragraph = segment_text(&preview, &visual, 1, 0);
-        let position = segment_position(&preview, &visual, 1, 0, 6);
-        visual.simulate_event(MouseDownEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-        });
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(paragraph.as_str()),
-            "expected triple click to select and copy the entire line segment"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_triple_click_in_multiline_code_block_copies_only_clicked_line(cx: &mut TestAppContext) {
-        init_test(cx);
-        let line_1 = "longer first line of the code block";
-        let line_2 = "short";
-        let line_3 = "日本語のコード行";
-        let markdown = format!("```\n{line_1}\n{line_2}\n{line_3}\n```");
-        let (preview, mut visual) = render_selection_preview(cx, &markdown).await;
-        let code = segment_text(&preview, &visual, 0, 0);
-        assert_eq!(code, format!("{line_1}\n{line_2}\n{line_3}"));
-
-        let line_1_start = code.find(line_1).unwrap();
-        let line_2_start = code.find(line_2).unwrap();
-        let line_3_start = code.find(line_3).unwrap();
-
-        let position = segment_position(&preview, &visual, 0, 0, line_1_start + 3);
-        visual.simulate_event(MouseDownEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-        });
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(line_1),
-            "expected triple click on code line 1 to copy only that line"
-        );
-
-        let position = segment_position_to_right_of_line(&preview, &visual, 0, 0, line_2_start);
-        visual.simulate_event(MouseDownEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-        });
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(line_2),
-            "expected triple click to the right of the short code line to copy only that line"
-        );
-
-        let position = segment_position(&preview, &visual, 0, 0, line_3_start + 3);
-        visual.simulate_event(MouseDownEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-        });
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(line_3),
-            "expected triple click on the Japanese code line to copy only that line"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_triple_click_on_paragraph_hard_break_copies_only_clicked_line(cx: &mut TestAppContext) {
-        init_test(cx);
-        let markdown = "first\\\nsecond";
-        let (preview, mut visual) = render_selection_preview(cx, markdown).await;
-        let paragraph = segment_text(&preview, &visual, 0, 0);
-        assert_eq!(paragraph, "first\nsecond");
-
-        let position = segment_position(&preview, &visual, 0, 0, 7);
-        visual.simulate_event(MouseDownEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-        });
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some("second"),
-            "expected triple click on the second hard-break line to copy only that line"
-        );
-
-        let position = segment_position(&preview, &visual, 0, 0, 2);
-        visual.simulate_event(MouseDownEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 3,
-        });
-        visual.dispatch_action(markdown::Copy);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some("first"),
-            "expected triple click on the first hard-break line to copy only that line"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_drag_selection_across_wrapped_lines_copies_exact_text(cx: &mut TestAppContext) {
-        init_test(cx);
-        let paragraph = "wrapping words ".repeat(80);
-        let markdown = paragraph.trim_end().to_string();
-        let (preview, mut visual) = render_selection_preview(cx, &markdown).await;
-        let rendered = segment_text(&preview, &visual, 0, 0);
-        assert_eq!(rendered, markdown);
-
-        let layout_lines = preview.read_with(&visual, |view, _| {
-            let segments = view.rendered_texts.borrow();
-            let segment = segments
-                .iter()
-                .find(|segment| segment.block_ix == 0 && segment.segment_ix == 0)
-                .expect("expected rendered paragraph");
-            let bounds = segment.layout.bounds();
-            bounds.size.height / segment.layout.line_height()
-        });
-        assert!(
-            layout_lines > 2.,
-            "expected the test paragraph to wrap across multiple lines, got {layout_lines} lines"
-        );
-
-        let from = segment_position(&preview, &visual, 0, 0, 0);
-        let to = segment_position(&preview, &visual, 0, 0, rendered.len());
-        drag_select(&mut visual, from, to);
-        visual.dispatch_action(markdown::Copy);
-
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-            Some(rendered.as_str()),
-            "expected wrapped multiline drag selection to copy the full paragraph"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_table_drag_selection_copies_text(cx: &mut TestAppContext) {
-        init_test(cx);
-        let markdown = "| Alpha | Beta |\n| --- | --- |\n| Gamma | Delta |\n";
-        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
-        let (preview, mut visual) = build_preview_view(cx, markdown, language_registry).await;
-        visual.draw(
-            point(px(0.), px(0.)),
-            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
-            |_, _| preview.clone().into_any_element(),
-        );
-        visual.run_until_parked();
-
-        let cell = visual
-            .debug_bounds("markdown-table-first-cell")
-            .expect("expected the table's first cell to be rendered");
-        let y = cell.origin.y + cell.size.height / 2.;
-        let start = point(cell.origin.x + px(10.), y);
-        let end = point(cell.right() - px(4.), y);
-
-        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-        visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
-        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
-        visual.dispatch_action(markdown::Copy);
-
-        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        assert!(
-            clipboard.as_deref().unwrap_or("").contains("Alpha"),
-            "expected copied text to contain Alpha, got {clipboard:?}"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_table_double_click_selects_word_and_copies(cx: &mut TestAppContext) {
-        init_test(cx);
-        let markdown = "| Alpha | Beta |\n| --- | --- |\n| Gamma | Delta |\n";
-        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
-        let (preview, mut visual) = build_preview_view(cx, markdown, language_registry).await;
-        visual.draw(
-            point(px(0.), px(0.)),
-            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
-            |_, _| preview.clone().into_any_element(),
-        );
-        visual.run_until_parked();
-
-        let cell = visual
-            .debug_bounds("markdown-table-first-cell")
-            .expect("expected the table's first cell to be rendered");
-        let position = point(cell.origin.x + px(12.), cell.origin.y + cell.size.height / 2.);
-
-        visual.simulate_event(MouseDownEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 2,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 2,
-        });
-        visual.dispatch_action(markdown::Copy);
-
-        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        assert_eq!(
-            clipboard.as_deref(),
-            Some("Alpha"),
-            "expected double click to select and copy the exact word Alpha"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_select_all_and_copy_includes_offscreen_blocks(cx: &mut TestAppContext) {
-        init_test(cx);
-        let markdown = markdown_with_paragraphs(30);
-        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
-        let (preview, mut visual) = build_preview_view(cx, &markdown, language_registry).await;
-        visual.draw(
-            point(px(0.), px(0.)),
-            size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)),
-            |_, _| preview.clone().into_any_element(),
-        );
-        visual.run_until_parked();
-        focus_preview(&preview, &mut visual);
-
-        visual.dispatch_action(editor::actions::SelectAll);
-        visual.dispatch_action(markdown::Copy);
-
-        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        let clipboard = clipboard.unwrap_or_default();
-        let mut expected_parts = Vec::new();
-        for i in 0..30 {
-            expected_parts.push(format!("Heading {i}"));
-            expected_parts.push(format!("Paragraph {i} with enough text to render a block."));
         }
-        let expected = expected_parts.join("\n\n");
+    }
+
+    fn mouse_move(position: Point<Pixels>, pressed_button: Option<MouseButton>) -> MouseMoveEvent {
+        MouseMoveEvent {
+            position,
+            pressed_button,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn preview_settings(cx: &mut VisualTestContext) -> MarkdownPreviewSettings {
+        cx.update(|_, cx| *MarkdownPreviewSettings::get_global(cx))
+    }
+
+    async fn persisted_settings(cx: &mut VisualTestContext, project: &Entity<Project>) -> serde_json::Value {
+        let fs = project.read_with(&cx.cx, |project, _| project.fs().clone());
+        fs.load(paths::settings_file())
+            .await
+            .ok()
+            .and_then(|text| settings_json::parse_json_with_comments(&text).ok())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn preview_width_uses_symmetric_distance_from_center_and_clamps() {
+        let center_x = px(500.0);
+        let pane_width = px(1000.0);
         assert_eq!(
-            clipboard, expected,
-            "expected SelectAll + Copy to include every block including off-screen ones"
+            preview_width_from_pointer(px(400.0), center_x, pane_width),
+            MIN_PREVIEW_CONTENT_WIDTH
         );
-    }
-
-    #[test]
-    fn test_surrounding_line_range_single_line() {
-        assert_eq!(surrounding_line_range("hello", 0), 0..5);
-        assert_eq!(surrounding_line_range("hello", 2), 0..5);
-        assert_eq!(surrounding_line_range("hello", 5), 0..5);
-    }
-
-    #[test]
-    fn test_surrounding_line_range_multiline_code_lines() {
-        let code = "longest line here\nshort\nthird line";
-        assert_eq!(surrounding_line_range(code, 0), 0..17);
-        assert_eq!(surrounding_line_range(code, 5), 0..17);
-
-        let short_start = code.find("short").unwrap();
-        let short_end = short_start + "short".len();
-        assert_eq!(surrounding_line_range(code, short_start + 2), short_start..short_end);
-
-        let newline_after_short = short_end;
         assert_eq!(
-            surrounding_line_range(code, newline_after_short),
-            short_start..short_end
+            preview_width_from_pointer(px(600.0), center_x, pane_width),
+            MIN_PREVIEW_CONTENT_WIDTH
         );
-
-        let third_start = code.find("third line").unwrap();
-        assert_eq!(surrounding_line_range(code, third_start + 3), third_start..code.len());
+        assert_eq!(preview_width_from_pointer(px(100.0), center_x, pane_width), px(800.0));
+        assert_eq!(preview_width_from_pointer(px(900.0), center_x, pane_width), px(800.0));
+        assert_eq!(
+            preview_width_from_pointer(px(490.0), center_x, pane_width),
+            MIN_PREVIEW_CONTENT_WIDTH
+        );
+        assert_eq!(preview_width_from_pointer(px(0.0), center_x, pane_width), pane_width);
+        assert_eq!(preview_width_from_pointer(px(1000.0), center_x, pane_width), pane_width);
     }
 
     #[test]
-    fn test_surrounding_line_range_at_newline_and_empty_lines() {
-        assert_eq!(surrounding_line_range("one\ntwo", 3), 0..3);
-        assert_eq!(surrounding_line_range("one\ntwo", 4), 4..7);
-        assert_eq!(surrounding_line_range("\n\n", 0), 0..0);
-        assert_eq!(surrounding_line_range("\n\n", 1), 1..1);
-        assert_eq!(surrounding_line_range("\n\n", 2), 2..2);
-        assert_eq!(surrounding_line_range("a\n\nb", 2), 2..2);
+    fn clamp_prefers_narrow_pane_width_over_minimum() {
+        assert_eq!(clamp_preview_content_width(px(500.0), px(300.0)), px(300.0));
+        assert_eq!(clamp_preview_content_width(px(100.0), px(300.0)), px(300.0));
+        assert_eq!(clamp_preview_content_width(px(100.0), px(0.0)), px(0.0));
+        assert_eq!(preview_width_from_pointer(px(500.0), px(500.0), px(300.0)), px(300.0));
     }
 
     #[test]
-    fn test_surrounding_line_range_crlf() {
-        let text = "first\r\nsecond";
-        assert_eq!(surrounding_line_range(text, 1), 0..5);
-        assert_eq!(surrounding_line_range(text, 6), 0..5);
-        assert_eq!(surrounding_line_range(text, 8), 7..13);
-        assert_eq!(surrounding_line_range(text, 13), 7..13);
+    fn full_width_snap_applies_only_within_margin() {
+        let pane_width = px(1000.0);
+        assert_eq!(
+            snap_preview_width_to_full(pane_width - FULL_WIDTH_SNAP_MARGIN, pane_width),
+            None
+        );
+        assert_eq!(snap_preview_width_to_full(px(975.0), pane_width), Some(px(975.0)));
+        assert_eq!(
+            snap_preview_width_to_full(preview_width_from_pointer(px(0.0), px(500.0), pane_width), pane_width),
+            None
+        );
+        assert_eq!(snap_preview_width_to_full(px(476.0), px(500.0)), None);
     }
 
     #[test]
-    fn test_surrounding_line_range_japanese_multibyte() {
-        let text = "こんにちは\n世界";
-        assert_eq!(surrounding_line_range(text, 0), 0..15);
-        assert_eq!(surrounding_line_range(text, 6), 0..15);
-        assert_eq!(surrounding_line_range(text, 15), 0..15);
-        assert_eq!(surrounding_line_range(text, 18), 16..22);
-        assert_eq!(surrounding_line_range(text, 999), 16..22);
+    fn settings_default_to_full_width_and_respect_explicit_limit() {
+        let content = settings::MarkdownPreviewSettingsContent::default();
+        assert_eq!(content.effective_max_width(), None);
+        let limited = settings::MarkdownPreviewSettingsContent {
+            limit_content_width: Some(true),
+            max_width: Some(settings::PixelSetting(900.0)),
+            ..Default::default()
+        };
+        assert_eq!(limited.effective_max_width(), Some(px(900.0)));
+    }
+
+    #[gpui::test]
+    fn markdown_preview_settings_register_gram_defaults(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let settings = *MarkdownPreviewSettings::get_global(cx);
+            assert_eq!(settings.max_width, None);
+            assert!(!settings.open_markdown_files_in_preview);
+        });
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    let preview = content.markdown_preview.get_or_insert_default();
+                    preview.limit_content_width = Some(true);
+                    preview.max_width = Some(settings::PixelSetting(900.0));
+                });
+            });
+        });
+        cx.update(|cx| {
+            assert_eq!(MarkdownPreviewSettings::get_global(cx).max_width, Some(px(900.0)));
+        });
+    }
+
+    #[gpui::test]
+    async fn single_click_on_resize_handle_does_not_persist_or_change_width(cx: &mut TestAppContext) {
+        let (preview, mut visual, project, _workspace) = build_preview(cx, "# Title\n\nBody").await;
+        assert_eq!(preview_settings(&mut visual).max_width, None);
+
+        with_pane_bounds(&preview, &mut visual, |view, window, cx| {
+            view.begin_resize(
+                ResizeEdge::Right,
+                &mouse_down(point(px(975.0), px(100.0)), 1),
+                window,
+                cx,
+            );
+            view.finish_resize(window, cx);
+        });
+        visual.run_until_parked();
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(!view.is_resizing);
+            assert!(!view.resize_has_dragged);
+            assert_eq!(view.drag_width, None);
+        });
+        assert_eq!(preview_settings(&mut visual).max_width, None);
+        let persisted = persisted_settings(&mut visual, &project).await;
+        assert!(persisted.get("markdown_preview").is_none());
+    }
+
+    #[gpui::test]
+    async fn drag_resize_updates_temporary_width_without_writing_until_drop(cx: &mut TestAppContext) {
+        let (preview, mut visual, project, _workspace) = build_preview(cx, "# Title\n\nBody").await;
+        assert_eq!(preview_settings(&mut visual).max_width, None);
+        // PREVIEW_WIDTH = 1000, SCROLLBAR_RESERVE_WIDTH = 16 -> inner_width = 984, center_x = 492
+        with_pane_bounds(&preview, &mut visual, |view, window, cx| {
+            view.begin_resize(
+                ResizeEdge::Left,
+                &mouse_down(point(px(242.0), px(100.0)), 1),
+                window,
+                cx,
+            );
+        });
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(view.is_resizing);
+            assert!(!view.resize_has_dragged);
+            assert_eq!(view.drag_width, None);
+            assert_eq!(view.hovered_resize_edge, Some(ResizeEdge::Left));
+        });
+        // ドラッグ中は設定ファイルを書き換えない。
+        assert_eq!(preview_settings(&mut visual).max_width, None);
+
+        with_pane_bounds(&preview, &mut visual, |view, window, cx| {
+            view.update_resize(
+                &mouse_move(point(px(92.3), px(120.0)), Some(MouseButton::Left)),
+                window,
+                cx,
+            );
+        });
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(view.resize_has_dragged);
+            assert!((f32::from(view.drag_width.unwrap()) - 799.4).abs() < 0.01);
+        });
+        assert_eq!(preview_settings(&mut visual).max_width, None);
+
+        with_pane_bounds(&preview, &mut visual, |view, window, cx| {
+            view.finish_resize(window, cx);
+        });
+        visual.run_until_parked();
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(!view.is_resizing);
+            assert!(!view.resize_has_dragged);
+        });
+        assert_eq!(preview_settings(&mut visual).max_width, Some(px(799.0)));
+        let persisted = persisted_settings(&mut visual, &project).await;
+        assert_eq!(persisted["markdown_preview"]["limit_content_width"], true);
+        assert_eq!(persisted["markdown_preview"]["max_width"], 799.0);
+    }
+
+    #[gpui::test]
+    async fn dragging_past_full_width_threshold_snaps_to_full_without_clobbering_max_width(cx: &mut TestAppContext) {
+        let (preview, mut visual, project, _workspace) = build_preview(cx, "# Title\n\nBody").await;
+        let fs = project.read_with(&visual.cx, |project, _| project.fs().clone());
+        visual.update(|_, cx| {
+            update_settings_file(
+                fs,
+                cx,
+                Box::new(|content, _| {
+                    let preview = content.markdown_preview.get_or_insert_default();
+                    preview.limit_content_width = Some(true);
+                    preview.max_width = Some(settings::PixelSetting(760.0));
+                }),
+            );
+        });
+        visual.run_until_parked();
+
+        with_pane_bounds(&preview, &mut visual, |view, window, cx| {
+            view.begin_resize(
+                ResizeEdge::Left,
+                &mouse_down(point(px(250.0), px(100.0)), 1),
+                window,
+                cx,
+            );
+            view.update_resize(
+                &mouse_move(point(px(5.0), px(100.0)), Some(MouseButton::Left)),
+                window,
+                cx,
+            );
+            assert_eq!(view.drag_width, None);
+            view.finish_resize(window, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(preview_settings(&mut visual).max_width, None);
+        let persisted = persisted_settings(&mut visual, &project).await;
+        assert_eq!(persisted["markdown_preview"]["limit_content_width"], false);
+        assert_eq!(persisted["markdown_preview"]["max_width"], 760.0);
+    }
+
+    #[gpui::test]
+    async fn double_click_reset_restores_full_width_and_preserves_existing_max_width(cx: &mut TestAppContext) {
+        let (preview, mut visual, project, _workspace) = build_preview(cx, "# Title\n\nBody").await;
+        let fs = project.read_with(&visual.cx, |project, _| project.fs().clone());
+        visual.update(|_, cx| {
+            update_settings_file(
+                fs,
+                cx,
+                Box::new(|content, _| {
+                    let preview = content.markdown_preview.get_or_insert_default();
+                    preview.limit_content_width = Some(true);
+                    preview.max_width = Some(settings::PixelSetting(600.0));
+                }),
+            );
+        });
+        visual.run_until_parked();
+        assert_eq!(preview_settings(&mut visual).max_width, Some(px(600.0)));
+
+        with_pane_bounds(&preview, &mut visual, |view, window, cx| {
+            view.begin_resize(
+                ResizeEdge::Right,
+                &mouse_down(point(px(200.0), px(100.0)), 2),
+                window,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(!view.is_resizing);
+            assert_eq!(view.drag_width, None);
+        });
+        assert_eq!(preview_settings(&mut visual).max_width, None);
+        let persisted = persisted_settings(&mut visual, &project).await;
+        assert_eq!(persisted["markdown_preview"]["limit_content_width"], false);
+        assert_eq!(persisted["markdown_preview"]["max_width"], 600.0);
+    }
+
+    #[gpui::test]
+    async fn mouse_move_without_pressed_button_ends_drag(cx: &mut TestAppContext) {
+        let (preview, mut visual, _project, _workspace) = build_preview(cx, "# Title\n\nBody").await;
+        with_pane_bounds(&preview, &mut visual, |view, window, cx| {
+            view.begin_resize(
+                ResizeEdge::Left,
+                &mouse_down(point(px(250.0), px(100.0)), 1),
+                window,
+                cx,
+            );
+            view.update_resize(
+                &mouse_move(point(px(242.0), px(100.0)), Some(MouseButton::Left)),
+                window,
+                cx,
+            );
+            view.update_resize(&mouse_move(point(px(100.0), px(100.0)), None), window, cx);
+        });
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(!view.is_resizing);
+            assert_eq!(view.drag_width, Some(px(500.0)));
+        });
+    }
+
+    #[gpui::test]
+    async fn preview_renders_resize_handles_outside_scrollbar_and_drag_works_via_events(cx: &mut TestAppContext) {
+        let (preview, mut visual, _project, _workspace) = build_preview(cx, "# Title\n\nBody").await;
+        visual.simulate_resize(size(px(PREVIEW_WIDTH), px(PREVIEW_HEIGHT)));
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+
+        let left = visual
+            .debug_bounds("markdown-preview-resize-left")
+            .expect("left resize handle should be rendered");
+        let right = visual
+            .debug_bounds("markdown-preview-resize-right")
+            .expect("right resize handle should be rendered");
+        assert_eq!(left.size.width, RESIZE_HANDLE_WIDTH);
+        assert_eq!(right.size.width, RESIZE_HANDLE_WIDTH);
+        assert!(left.origin.x <= px(0.5));
+        // 右ハンドルは縦スクロールバー領域（右端 SCROLLBAR_RESERVE_WIDTH）に重ならない。
+        assert!(right.right() <= px(PREVIEW_WIDTH) - SCROLLBAR_RESERVE_WIDTH + px(0.5));
+        assert!(right.origin.x >= px(PREVIEW_WIDTH) - SCROLLBAR_RESERVE_WIDTH - RESIZE_HANDLE_WIDTH - px(0.5));
+
+        let handle_center = left.center();
+
+        visual.simulate_mouse_move(handle_center, None, Modifiers::default());
+        preview.read_with(&visual.cx, |view, _| {
+            assert_eq!(view.hovered_resize_edge, Some(ResizeEdge::Left));
+        });
+        visual.simulate_mouse_down(handle_center, MouseButton::Left, Modifiers::default());
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(view.is_resizing);
+        });
+        // center_x = (1000 - 16) / 2 = 492 -> x = 292 gives width = 400
+        visual.simulate_mouse_move(
+            point(px(292.0), handle_center.y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        preview.read_with(&visual.cx, |view, _| {
+            assert_eq!(view.drag_width, Some(px(400.0)));
+        });
+        visual.simulate_mouse_up(
+            point(px(292.0), handle_center.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        preview.read_with(&visual.cx, |view, _| {
+            assert!(!view.is_resizing);
+        });
+        assert_eq!(preview_settings(&mut visual).max_width, Some(px(400.0)));
     }
 }

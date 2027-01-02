@@ -432,6 +432,10 @@ fn builtin_strings(primary_lang: &str) -> HashMap<Arc<str>, Arc<str>> {
             ("preview.markdown_tooltip", "Markdownのプレビュー"),
             ("preview.svg_tooltip", "SVGのプレビュー"),
             ("preview.open_to_side_hint", "{keystroke}で分割して開く"),
+            ("preview.show_source", "ソースを表示"),
+            ("preview.copy", "コピー"),
+            ("preview.copy_as_markdown", "Markdownとしてコピー"),
+            ("preview.copy_link", "リンクをコピー"),
         ],
         "en" => &[
             ("command_palette.placeholder", "Execute a command…"),
@@ -446,6 +450,10 @@ fn builtin_strings(primary_lang: &str) -> HashMap<Arc<str>, Arc<str>> {
             ("preview.markdown_tooltip", "Open Markdown Preview"),
             ("preview.svg_tooltip", "Open SVG Preview"),
             ("preview.open_to_side_hint", "Open to the side with {keystroke}"),
+            ("preview.show_source", "Show Source"),
+            ("preview.copy", "Copy"),
+            ("preview.copy_as_markdown", "Copy as Markdown"),
+            ("preview.copy_link", "Copy Link"),
         ],
         _ => &[],
     };

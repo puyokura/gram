@@ -1,12 +1,12 @@
 use gpui::{App, actions};
 use workspace::Workspace;
 
-pub mod markdown_elements;
-pub mod markdown_parser;
+pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
-pub mod markdown_renderer;
 
 pub use app_actions::preview::markdown::{OpenPreview, OpenPreviewToTheSide};
+
+use crate::markdown_preview_view::MarkdownPreviewView;
 
 actions!(
     markdown,
@@ -30,11 +30,15 @@ actions!(
         /// Markdown プレビューの末尾にスクロールします。
         ScrollToBottom,
         /// エディターと同期する追従 Markdown プレビューを開きます。
-        OpenFollowingPreview
+        OpenFollowingPreview,
+        /// プレビューを閉じてソースエディターへ戻ります。
+        CloseAndReturnToEditor
     ]
 );
 
 pub fn init(cx: &mut App) {
+    workspace::register_serializable_item::<MarkdownPreviewView>(cx);
+
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         let Some(window) = window else {
             return;
