@@ -3,6 +3,23 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      run_ubuntu_test:
+        description: "Run workspace tests on Ubuntu"
+        type: boolean
+        default: true
+      run_windows_test:
+        description: "Run workspace tests on Windows"
+        type: boolean
+        default: true
+      run_macos_test:
+        description: "Run workspace tests on macOS"
+        type: boolean
+        default: true
+      run_release_build:
+        description: "Run release build jobs without publishing a GitHub Release"
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -17,8 +34,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,14 +43,13 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  build:
-    name: Test (${{ matrix.os }})
-    if: github.ref_type == 'branch' && !startsWith(github.ref, 'refs/heads/test-release')
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+  test-ubuntu:
+    name: Test (ubuntu-latest)
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'branch') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_ubuntu_test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Code
         uses: actions/checkout@v7
@@ -42,12 +58,7 @@ jobs:
           persist-credentials: false
 
       - name: Cleanup
-        if: runner.os == 'Linux'
         run: ./script/ci-free-space
-
-      - name: Cargo path
-        if: runner.os == 'macOS'
-        run: echo "/Users/runner/.cargo/bin" >> $GITHUB_PATH
 
       - name: "Nextest: install"
         uses: taiki-e/install-action@v2
@@ -55,24 +66,68 @@ jobs:
           tool: cargo-nextest
 
       - name: Dependencies
-        if: runner.os == 'Linux'
         run: ./script/prepare-ci ci
 
+      - name: "Nextest: Ubuntu"
+        run: cargo nextest run --workspace --no-fail-fast --success-output never --show-progress none
+
+  test-macos:
+    name: Test (macos-latest)
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/test-release')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_macos_test)
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - name: Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Cargo path
+        run: echo "/Users/runner/.cargo/bin" >> $GITHUB_PATH
+
+      - name: "Nextest: install"
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: "Nextest: macOS"
+        run: cargo nextest run --workspace --no-fail-fast --success-output never --show-progress none
+
+  test-windows:
+    name: Test (windows-latest)
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/test-release')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_windows_test)
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: "Nextest: install"
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: "Nextest: Windows"
-        if: runner.os == 'Windows'
         env:
           MAKEOPTS: "-j2 -l2"
           CARGO_BUILD_JOBS: "2"
         run: cargo nextest run --workspace --no-fail-fast --success-output never --show-progress none
 
-      - name: "Nextest: non-Windows"
-        if: runner.os != 'Windows'
-        run: cargo nextest run --workspace --no-fail-fast --success-output never --show-progress none
-
   release-linux:
     name: Release Linux (${{ matrix.arch }})
-    if: github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/test-release')
+    if: >-
+      (github.event_name == 'push' && (github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/test-release'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_release_build)
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       matrix:
         include:
@@ -117,8 +172,11 @@ jobs:
 
   release-windows:
     name: Release Windows
-    if: github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/test-release')
+    if: >-
+      (github.event_name == 'push' && (github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/test-release'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_release_build)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       matrix:
         include:
@@ -156,8 +214,11 @@ jobs:
 
   release-windows-portable:
     name: Release Windows Portable (Offline)
-    if: github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/test-release')
+    if: >-
+      (github.event_name == 'push' && (github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/test-release'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_release_build)
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - name: Code
         uses: actions/checkout@v7
@@ -178,9 +239,10 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [release-linux, release-windows, release-windows-portable]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
