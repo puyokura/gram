@@ -742,6 +742,195 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
                     ),
                     metadata: None,
                 }),
+                SettingsPageItem::SectionHeader("Markdown プレビュー"),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "フォントファミリー",
+                    description: "Markdown プレビュー本文に使用するフォントファミリーです。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.font_family"),
+                        pick: |settings_content| {
+                            settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .font_family
+                                .as_ref()
+                        },
+                        write: |settings_content, value| {
+                            settings_content
+                                .markdown_preview
+                                .get_or_insert_default()
+                                .font_family = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "コードフォントファミリー",
+                    description: "Markdown プレビューのコードブロックとインラインコードに使用するフォントファミリーです。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.code_font_family"),
+                        pick: |settings_content| {
+                            settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .code_font_family
+                                .as_ref()
+                        },
+                        write: |settings_content, value| {
+                            settings_content
+                                .markdown_preview
+                                .get_or_insert_default()
+                                .code_font_family = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "フォントサイズ",
+                    description: "Markdown プレビュー本文のフォントサイズです。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.font_size"),
+                        pick: |settings_content| {
+                            settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .font_size
+                                .as_ref()
+                        },
+                        write: |settings_content, value| {
+                            settings_content
+                                .markdown_preview
+                                .get_or_insert_default()
+                                .font_size = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "テーマ",
+                    description: "Markdown プレビュー専用のテーマです。未設定時は現在のテーマを使用します。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.theme"),
+                        pick: |settings_content| {
+                            match settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .theme
+                                .as_ref()?
+                            {
+                                settings::ThemeSelection::Static(name) => Some(name),
+                                settings::ThemeSelection::Dynamic { dark, .. } => Some(dark),
+                            }
+                        },
+                        write: |settings_content, value| {
+                            let markdown_preview = settings_content
+                                .markdown_preview
+                                .get_or_insert_default();
+                            markdown_preview.theme = value.map(settings::ThemeSelection::Static);
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "見出しフォントウェイト",
+                    description: "Markdown プレビューの見出し (H1〜H6) のフォントの太さ（100〜900）です。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.heading_font_weight"),
+                        pick: |settings_content| {
+                            settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .heading_font_weight
+                                .as_ref()
+                        },
+                        write: |settings_content, value| {
+                            settings_content
+                                .markdown_preview
+                                .get_or_insert_default()
+                                .heading_font_weight = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "Markdown ファイルをプレビューで開く",
+                    description: "Markdown ファイルを開いたときに自動でプレビューを表示するかどうかです。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.open_markdown_files_in_preview"),
+                        pick: |settings_content| {
+                            settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .open_markdown_files_in_preview
+                                .as_ref()
+                        },
+                        write: |settings_content, value| {
+                            settings_content
+                                .markdown_preview
+                                .get_or_insert_default()
+                                .open_markdown_files_in_preview = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "本文の横幅を制限",
+                    description: "Markdown プレビュー本文の幅を制限して中央寄せにします。無効時はペイン幅いっぱいに表示します。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.limit_content_width"),
+                        pick: |settings_content| {
+                            settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .limit_content_width
+                                .as_ref()
+                        },
+                        write: |settings_content, value| {
+                            settings_content
+                                .markdown_preview
+                                .get_or_insert_default()
+                                .limit_content_width = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "最大幅",
+                    description: "本文の横幅を制限した場合の最大幅（ピクセル）です。",
+                    aliases: None,
+                    field: Box::new(SettingField {
+                        json_path: Some("markdown_preview.max_width"),
+                        pick: |settings_content| {
+                            settings_content
+                                .markdown_preview
+                                .as_ref()?
+                                .max_width
+                                .as_ref()
+                        },
+                        write: |settings_content, value| {
+                            settings_content
+                                .markdown_preview
+                                .get_or_insert_default()
+                                .max_width = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
                 SettingsPageItem::SectionHeader("テキスト描画"),
                 SettingsPageItem::SettingItem(SettingItem {
                     title: "テキスト描画モード",

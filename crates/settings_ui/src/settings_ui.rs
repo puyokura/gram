@@ -507,6 +507,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::WindowDecorations>(render_dropdown)
         .add_basic_renderer::<settings::OptionAsAlt>(render_dropdown)
         .add_basic_renderer::<settings::FontSize>(render_editable_number_field)
+        .add_basic_renderer::<settings::PixelSetting>(render_pixel_setting_field)
         .add_basic_renderer::<settings::Decoration>(render_editable_number_field)
         .add_basic_renderer::<settings::SupertabFallback>(render_dropdown)
         .add_basic_renderer::<settings::SyncKillRing>(render_dropdown)
@@ -3374,6 +3375,40 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
                     cx,
                     Box::new(move |settings, _cx| {
                         (field.write)(settings, Some(value));
+                    }),
+                )
+                .log_err(); // todo(settings_ui) don't log err
+            }
+        })
+        .into_any_element()
+}
+
+fn render_pixel_setting_field(
+    field: SettingField<settings::PixelSetting>,
+    file: SettingsUiFile,
+    _metadata: Option<&SettingsFieldMetadata>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (_, value) = SettingsStore::global(cx).get_value(file.to_settings(), true, field.pick);
+    let value = value.map(|value| value.0).unwrap_or(0.0);
+
+    let id = field
+        .json_path
+        .map(|p| format!("numeric_stepper_{}", p))
+        .unwrap_or_else(|| "numeric_stepper".to_string());
+
+    NumberField::new(id, value, window, cx)
+        .mode(NumberFieldMode::Edit, cx)
+        .tab_index(0_isize)
+        .on_change({
+            move |value, _window, cx| {
+                let value = *value;
+                update_settings_file(
+                    file.clone(),
+                    cx,
+                    Box::new(move |settings, _cx| {
+                        (field.write)(settings, Some(settings::PixelSetting(value.max(0.0))));
                     }),
                 )
                 .log_err(); // todo(settings_ui) don't log err

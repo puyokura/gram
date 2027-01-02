@@ -1,6 +1,7 @@
 mod editor;
 mod extension;
 mod language;
+mod markdown_preview;
 mod project;
 mod terminal;
 mod theme;
@@ -9,6 +10,7 @@ mod workspace;
 pub use editor::*;
 pub use extension::*;
 pub use language::*;
+pub use markdown_preview::*;
 pub use project::*;
 pub use terminal::*;
 pub use theme::*;
@@ -26,6 +28,40 @@ use std::sync::Arc;
 pub use util::serde::default_true;
 
 use crate::{ActiveSettingsProfileName, merge_from};
+
+/// A non-negative size in pixels.
+///
+/// Valid range: 0.0 and up
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    PartialOrd,
+    derive_more::FromStr,
+    derive_more::Deref,
+    derive_more::From,
+)]
+#[serde(transparent)]
+pub struct PixelSetting(#[serde(serialize_with = "crate::serialize_f32_with_two_decimal_places")] pub f32);
+
+impl std::fmt::Display for PixelSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rounded = (self.0 * 100.0).round() / 100.0;
+        write!(f, "{rounded}")
+    }
+}
+
+impl From<PixelSetting> for gpui::Pixels {
+    fn from(value: PixelSetting) -> Self {
+        gpui::px(value.0)
+    }
+}
 
 #[with_fallible_options]
 #[derive(Debug, PartialEq, Default, Clone, Serialize, Deserialize, JsonSchema, MergeFrom)]
@@ -88,6 +124,9 @@ pub struct SettingsContent {
     pub helix_mode: Option<bool>,
 
     pub journal: Option<JournalSettingsContent>,
+
+    /// Configuration for the Markdown preview.
+    pub markdown_preview: Option<MarkdownPreviewSettingsContent>,
 
     /// A map of log scopes to the desired log level.
     /// Useful for filtering out noisy logs or enabling more verbose logging.

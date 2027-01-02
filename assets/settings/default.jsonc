@@ -95,6 +95,25 @@
     // 画像ファイルサイズの単位: "binary"（KiB、MiB）または 10 進（KB、MB）
     "unit": "binary",
   },
+  // Markdown プレビューの設定
+  "markdown_preview": {
+    // プレビュー本文に使用するフォント名。未設定時は UI フォントを使用します。
+    "font_family": null,
+    // コードブロックとインラインコードに使用するフォント名。未設定時はバッファーフォントを使用します。
+    "code_font_family": null,
+    // プレビュー本文のフォントサイズ。未設定時は UI フォントサイズを使用します。
+    "font_size": null,
+    // プレビュー専用のテーマ。未設定時は現在のテーマを使用します。
+    "theme": null,
+    // 見出し (H1〜H6) のフォントウェイト（100〜900）。既定は 600。
+    "heading_font_weight": 600,
+    // Markdown ファイルを開いたときに自動でプレビューを開くか。既定は false。
+    "open_markdown_files_in_preview": false,
+    // 本文の横幅を制限して中央寄せにするか。Gram の既定は false（ペイン幅いっぱいに表示）。
+    "limit_content_width": false,
+    // 横幅を制限する場合の最大幅（ピクセル）。Gram の既定は 1200。
+    "max_width": 1200.0,
+  },
   // マウスで複数カーソルを追加するときに使う修飾キーを指定します。ホバーリンクのマウスジェスチャーは、複数カーソル用の修飾キーと競合しないように調整されます。
   //
   // 1. Linux と Windows では `Alt`、macOS では `Option` に対応します:
