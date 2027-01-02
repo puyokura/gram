@@ -51,7 +51,11 @@ pub const MIN_PREVIEW_CONTENT_WIDTH: Pixels = px(360.0);
 /// ペイン幅からこのマージン以内まで広げた場合は全幅へスナップする。
 pub const FULL_WIDTH_SNAP_MARGIN: Pixels = px(24.0);
 /// 左右エッジのリサイズハンドル幅。
-pub const RESIZE_HANDLE_WIDTH: Pixels = px(10.0);
+pub const RESIZE_HANDLE_WIDTH: Pixels = px(12.0);
+/// 全幅表示時に左端のペイン分割線と重ならないよう内側へ逃がすオフセット。
+const FULL_WIDTH_LEFT_HANDLE_INSET: Pixels = px(4.0);
+/// 全幅表示時に右端スクロールバー領域と分離するオフセット。
+const FULL_WIDTH_RIGHT_HANDLE_INSET: Pixels = px(2.0);
 /// 右端の縦スクロールバー領域として確保する幅。リサイズハンドルと重ならないようにする。
 pub const SCROLLBAR_RESERVE_WIDTH: Pixels = px(16.0);
 
@@ -1932,6 +1936,10 @@ impl Render for MarkdownPreviewView {
                 .unwrap_or(width)
         });
         let indicator_color = theme.colors().text_accent;
+        let idle_rail_color = theme.colors().border_variant.opacity(0.45);
+        let idle_grip_color = theme.colors().border.opacity(0.6);
+        let badge_bg = theme.colors().elevated_surface_background;
+        let badge_border = theme.colors().border;
         let markdown_element = self.render_markdown_element(&theme, window, cx);
         let markdown = self.markdown.clone();
         let bounds_handle = cx.entity().downgrade();
@@ -1939,9 +1947,20 @@ impl Render for MarkdownPreviewView {
         let is_resizing_for_canvas = self.is_resizing;
         let hovered_edge = self.hovered_resize_edge;
         let is_resizing = self.is_resizing;
+        let is_full_width = display_width.is_none();
+        let width_badge_label = if is_resizing {
+            Some(match display_width {
+                Some(width) => format!("{}px", f32::from(width).round() as i32),
+                None => i18n::LocaleRegistry::try_global(cx)
+                    .map(|registry| registry.translate_or("preview.full_width", "全幅").into_owned())
+                    .unwrap_or_else(|| "全幅".to_string()),
+            })
+        } else {
+            None
+        };
         let render_handle = |edge: ResizeEdge, cx: &mut Context<Self>| -> AnyElement {
             let hovered = hovered_edge == Some(edge);
-            let indicator = is_resizing || hovered;
+            let active = is_resizing || hovered;
             let handle_id = match edge {
                 ResizeEdge::Left => "markdown-preview-resize-left",
                 ResizeEdge::Right => "markdown-preview-resize-right",
@@ -1953,8 +1972,24 @@ impl Render for MarkdownPreviewView {
                 .top_0()
                 .h_full()
                 .w(RESIZE_HANDLE_WIDTH)
-                .when(edge == ResizeEdge::Left, |this| this.left_0())
-                .when(edge == ResizeEdge::Right, |this| this.right_0())
+                .when(edge == ResizeEdge::Left, |this| {
+                    if is_full_width {
+                        this.left(FULL_WIDTH_LEFT_HANDLE_INSET)
+                    } else {
+                        this.left_0()
+                    }
+                })
+                .when(edge == ResizeEdge::Right, |this| {
+                    if is_full_width {
+                        this.right(FULL_WIDTH_RIGHT_HANDLE_INSET)
+                    } else {
+                        this.right_0()
+                    }
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .block_mouse_except_scroll()
                 .cursor_ew_resize()
                 .on_hover(cx.listener(move |view, hovered, _window, cx| {
                     if *hovered {
@@ -1978,11 +2013,15 @@ impl Render for MarkdownPreviewView {
                         .absolute()
                         .top_0()
                         .h_full()
-                        .w(px(2.0))
-                        .when(edge == ResizeEdge::Left, |this| this.left_0())
-                        .when(edge == ResizeEdge::Right, |this| this.right_0())
-                        .when(indicator, |this| this.bg(indicator_color))
-                        .when(!indicator, |this| this.opacity(0.0)),
+                        .w(if active { px(2.0) } else { px(1.0) })
+                        .bg(if active { indicator_color } else { idle_rail_color }),
+                )
+                .child(
+                    div()
+                        .w(if active { px(4.0) } else { px(3.0) })
+                        .h(px(36.0))
+                        .rounded_full()
+                        .bg(if active { indicator_color } else { idle_grip_color }),
                 )
                 .into_any_element()
         };
@@ -1992,6 +2031,7 @@ impl Render for MarkdownPreviewView {
             .debug_selector(|| "markdown-preview-root".to_string())
             .key_context("MarkdownPreview")
             .track_focus(&self.focus_handle(cx))
+            .when(is_resizing, |this| this.cursor_ew_resize())
             .on_hover(cx.listener(|view, hovered, _window, cx| {
                 if !hovered && view.hovered_url.take().is_some() {
                     cx.notify();
@@ -2194,6 +2234,28 @@ impl Render for MarkdownPreviewView {
                             .child(render_handle(ResizeEdge::Right, cx)),
                     ),
             )
+            .when_some(width_badge_label, |this, label| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .left_0()
+                        .w_full()
+                        .pr(SCROLLBAR_RESERVE_WIDTH)
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .child(Label::new(label).size(LabelSize::Small)),
+                        ),
+                )
+            })
             .when_some(hovered_url, |this, hovered_url| {
                 this.child(
                     div()
@@ -2930,10 +2992,19 @@ mod tests {
             .expect("right resize handle should be rendered");
         assert_eq!(left.size.width, RESIZE_HANDLE_WIDTH);
         assert_eq!(right.size.width, RESIZE_HANDLE_WIDTH);
-        assert!(left.origin.x <= px(0.5));
+        // 全幅時はペイン分割線と干渉しないよう内側へ逃がす。
+        assert!(left.origin.x >= FULL_WIDTH_LEFT_HANDLE_INSET - px(0.5));
+        assert!(left.origin.x <= FULL_WIDTH_LEFT_HANDLE_INSET + px(0.5));
         // 右ハンドルは縦スクロールバー領域（右端 SCROLLBAR_RESERVE_WIDTH）に重ならない。
         assert!(right.right() <= px(PREVIEW_WIDTH) - SCROLLBAR_RESERVE_WIDTH + px(0.5));
-        assert!(right.origin.x >= px(PREVIEW_WIDTH) - SCROLLBAR_RESERVE_WIDTH - RESIZE_HANDLE_WIDTH - px(0.5));
+        assert!(
+            right.origin.x
+                >= px(PREVIEW_WIDTH)
+                    - SCROLLBAR_RESERVE_WIDTH
+                    - RESIZE_HANDLE_WIDTH
+                    - FULL_WIDTH_RIGHT_HANDLE_INSET
+                    - px(0.5)
+        );
 
         let handle_center = left.center();
 
