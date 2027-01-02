@@ -595,11 +595,11 @@ impl Style {
                     (true, true) => return None,
                     // x visible, y hidden
                     (true, false) => {
-                        Bounds::from_corners(point(min.x, bounds.origin.y), point(max.x, bounds.bottom_right().y))
+                        Bounds::from_corners(point(bounds.origin.x, min.y), point(bounds.bottom_right().x, max.y))
                     }
                     // x hidden, y visible
                     (false, true) => {
-                        Bounds::from_corners(point(bounds.origin.x, min.y), point(bounds.bottom_right().x, max.y))
+                        Bounds::from_corners(point(min.x, bounds.origin.y), point(max.x, bounds.bottom_right().y))
                     }
                     // both hidden
                     (false, false) => Bounds::from_corners(min, max),
@@ -1434,5 +1434,48 @@ mod tests {
         );
 
         assert_eq!(Some(FontWeight::SEMIBOLD), style.text_style().unwrap().font_weight);
+    }
+
+    #[test]
+    fn overflow_mask_insets_only_hidden_axis_borders() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(50.)));
+        let base = Style {
+            border_color: Some(crate::black()),
+            border_widths: Edges {
+                top: px(2.).into(),
+                right: px(3.).into(),
+                bottom: px(4.).into(),
+                left: px(5.).into(),
+            },
+            ..Default::default()
+        };
+
+        let x_scroll = Style {
+            overflow: Point {
+                x: Overflow::Scroll,
+                y: Overflow::Visible,
+            },
+            ..base.clone()
+        };
+        assert_eq!(
+            x_scroll.overflow_mask(bounds, px(16.)),
+            Some(ContentMask {
+                bounds: Bounds::from_corners(point(px(5.), px(0.)), point(px(97.), px(50.)))
+            })
+        );
+
+        let y_scroll = Style {
+            overflow: Point {
+                x: Overflow::Visible,
+                y: Overflow::Scroll,
+            },
+            ..base
+        };
+        assert_eq!(
+            y_scroll.overflow_mask(bounds, px(16.)),
+            Some(ContentMask {
+                bounds: Bounds::from_corners(point(px(0.), px(2.)), point(px(100.), px(46.)))
+            })
+        );
     }
 }

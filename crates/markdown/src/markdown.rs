@@ -6536,6 +6536,80 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn test_table_bottom_row_stays_inside_table_bounds_across_widths(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        const TABLE_MD: &str = "\
+| 項目 | 説明 | 状態 |
+| --- | --- | --- |
+| 1 | とても長い説明文を入れて幅を変えたときに折り返しが発生するようにするテスト行です | 完了 |
+| 2 | もう一つ長めの説明文を配置して行の高さが変化する境界幅を広く踏むようにします | 進行中 |
+| 3 | 三行目も折り返しが発生する程度の長さの日本語テキストをここに入れておきます | 確認中 |
+| 4 | 最下行のテキストがテーブル枠の下にクリップされて消えないことを検証する行です | 未着手 |
+";
+
+        struct TableView {
+            markdown: Entity<Markdown>,
+            width: Pixels,
+        }
+
+        impl Render for TableView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme().clone();
+                let style = MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, &theme, window, cx);
+                div().size_full().child(
+                    div()
+                        .w(self.width)
+                        .px_4()
+                        .child(MarkdownElement::new(self.markdown.clone(), style)),
+                )
+            }
+        }
+
+        let window = cx.open_window(size(px(1200.), px(900.)), |_, cx| {
+            let markdown = cx.new(|cx| Markdown::new(TABLE_MD.into(), None, None, cx));
+            TableView {
+                markdown,
+                width: px(1000.),
+            }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut visual).unwrap();
+
+        for width in (360..=1000).step_by(10) {
+            view.update(&mut visual, |view, cx| {
+                view.width = px(width as f32);
+                cx.notify();
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            });
+
+            let table_bounds = visual
+                .debug_bounds("markdown_table")
+                .expect("table should have been rendered");
+            let last_row_cell = visual
+                .debug_bounds("markdown_table_cell_3_1")
+                .expect("last row cell should have been rendered");
+            assert!(
+                last_row_cell.bottom() <= table_bounds.bottom() + px(0.5),
+                "at width={width}px: last row bottom ({:?}) exceeds table bottom ({:?}), table={:?}, cell={:?}",
+                last_row_cell.bottom(),
+                table_bounds.bottom(),
+                table_bounds,
+                last_row_cell,
+            );
+            assert!(
+                last_row_cell.size.height > px(0.0),
+                "at width={width}px: last row collapsed to zero height: {:?}",
+                last_row_cell,
+            );
+        }
+    }
+
     #[test]
     fn test_table_state_current_cell_alignment_centers_headers() {
         let mut table = TableState::default();
