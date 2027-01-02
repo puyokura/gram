@@ -1,57 +1,44 @@
-use std::cmp::min;
-use std::path::{Path, PathBuf};
-use std::{borrow::Cow, sync::Arc, time::Duration};
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::Arc;
 
-use anyhow::Result;
 use app_actions::{ChangeKeybinding, OpenDocs, OpenDocsAt, OpenGramUrl, docs_search};
 use assets::lookup_docs;
 use editor::EditorEvent;
 use gpui::{
-    Action, Entity, EventEmitter, FocusHandle, Focusable, IsZero as _, ListState, RetainAllImageCache, Task,
-    WeakEntity, list,
+    Action, Entity, EventEmitter, FocusHandle, Focusable, IsZero as _, RetainAllImageCache, ScrollHandle, WeakEntity,
+    point, px,
 };
 use language::LanguageRegistry;
-use markdown_preview::markdown_elements::{Link, ParsedMarkdown, ParsedMarkdownElement};
-use markdown_preview::markdown_parser::parse_markdown;
-use markdown_preview::markdown_renderer::{MermaidState, RenderContext, render_markdown_block};
+use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
 use markdown_preview::{ScrollDown, ScrollDownByItem, ScrollPageDown, ScrollPageUp, ScrollUp, ScrollUpByItem};
 use regex::Regex;
 use settings::Settings as _;
-use theme::ThemeSettings;
+use theme::{ActiveTheme as _, ThemeSettings};
 use ui::{Tooltip, WithScrollbar as _, prelude::*};
 use workspace::{Item, ItemHandle, Workspace};
-
-const REPARSE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 pub fn init(cx: &mut App) {
     cx.observe_new(DocumentationView::register).detach();
 }
 
 pub(crate) struct DocumentationView {
-    workspace: WeakEntity<Workspace>,
     image_cache: Entity<RetainAllImageCache>,
     focus_handle: FocusHandle,
-    language_registry: Arc<LanguageRegistry>,
-    contents: Option<ParsedMarkdown>,
-    selected_block: usize,
-    list_state: ListState,
+    markdown: Entity<Markdown>,
+    scroll_handle: ScrollHandle,
     current: SharedString,
     back: Vec<SharedString>,
     forward: Vec<SharedString>,
-    mermaid_state: MermaidState,
-    parsing_markdown_task: Option<Task<Result<()>>>,
 }
 
 impl EventEmitter<EditorEvent> for DocumentationView {}
 
 impl Render for DocumentationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.current.clone();
-        let settings = ThemeSettings::get_global(cx);
-        let buffer_size = settings.buffer_font_size(cx);
-        let line_height = (2 * buffer_size).round();
         let theme = cx.theme();
-
+        let markdown = self.markdown.clone();
+        let current = self.current.clone();
         v_flex()
             .image_cache(self.image_cache.clone())
             .id("DocumentationView")
@@ -63,26 +50,38 @@ impl Render for DocumentationView {
             .on_action(cx.listener(DocumentationView::scroll_down))
             .on_action(cx.listener(DocumentationView::scroll_up_by_item))
             .on_action(cx.listener(DocumentationView::scroll_down_by_item))
-            .text_size(buffer_size)
-            .line_height(line_height)
             .size_full()
-            .p_4()
-            .gap_2()
             .bg(theme.colors().editor_background)
             .child(self.render_toolbar(window, cx))
-            .child(div().flex_grow().map(|this| {
-                let current = current.clone();
-                this.child(
-                    list(
-                        self.list_state.clone(),
-                        cx.processor(move |this, ix, window, cx| {
-                            this.render_markdown_block(current.clone(), ix, window, cx)
+            .child(
+                div()
+                    .id("doc-view-scroll")
+                    .flex_grow()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .restrict_scroll_to_axis()
+                    .p_4()
+                    .child(
+                        MarkdownElement::new(
+                            markdown.clone(),
+                            MarkdownStyle::themed(MarkdownFont::Editor, window, cx),
+                        )
+                        .input_focus_handle(self.focus_handle.clone())
+                        .scroll_handle(self.scroll_handle.clone())
+                        .on_url_click(move |url, window, cx| {
+                            if let Some(fragment) = url.strip_prefix('#') {
+                                markdown.update(cx, |markdown, cx| {
+                                    markdown.scroll_to_heading(fragment, cx);
+                                });
+                                return;
+                            }
+                            let resolved = resolve_doc_url(&current, url.as_ref());
+                            open_doc_url(resolved.into(), window, cx);
                         }),
-                    )
-                    .size_full(),
-                )
-            }))
-            .vertical_scrollbar_for(&self.list_state, window, cx)
+                    ),
+            )
+            .vertical_scrollbar_for(&self.scroll_handle, window, cx)
     }
 }
 
@@ -105,11 +104,10 @@ pub fn open_doc_url(url: SharedString, window: &mut Window, cx: &mut App) {
         cx.open_url(&url);
     } else {
         let url = url.strip_prefix("./").unwrap_or(&url);
-        // TODO: Anchor links are not supported yet
-        if url.starts_with("#") {
+        if url.starts_with('#') {
             return;
         }
-        let url = url.split_once("#").map(|s| s.0).unwrap_or(url);
+        let url = url.split_once('#').map(|s| s.0).unwrap_or(url);
         let url = format!("gram://docs/{url}");
         let url = if url.contains(".md#") {
             url.replace(".md#", "#")
@@ -119,6 +117,41 @@ pub fn open_doc_url(url: SharedString, window: &mut Window, cx: &mut App) {
             url
         };
         window.dispatch_action(Box::new(OpenDocsAt { path: url }), cx);
+    }
+}
+
+fn resolve_doc_url(current: &str, url: &str) -> String {
+    if url.starts_with("gram://") || url.starts_with("http://") || url.starts_with("https://") || url.starts_with('#') {
+        return url.to_string();
+    }
+    let (path_part, fragment) = match url.split_once('#') {
+        Some((p, frag)) => (p, Some(frag)),
+        None => (url, None),
+    };
+    let mut normalized: Vec<String> = Path::new(current)
+        .parent()
+        .map(|parent| {
+            parent
+                .to_string_lossy()
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for segment in path_part.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                normalized.pop();
+            }
+            other => normalized.push(other.to_string()),
+        }
+    }
+    let text = normalized.join("/");
+    match fragment {
+        Some(frag) => format!("gram://docs/{text}#{frag}"),
+        None => format!("gram://docs/{text}"),
     }
 }
 
@@ -160,74 +193,6 @@ impl DocumentationView {
         )
     }
 
-    fn render_markdown_block(
-        &mut self,
-        current: SharedString,
-        ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(contents) = &self.contents else {
-            return div().into_any();
-        };
-
-        let mut render_cx = RenderContext::new(Some(self.workspace.clone()), &self.mermaid_state, window, cx)
-            .with_link_clicked_callback(move |link: Link, window, cx| match link {
-                Link::Web { url } => open_doc_url(url.into(), window, cx),
-                Link::Fragment { id } => open_doc_url(id.into(), window, cx),
-                Link::Path { path, .. } => {
-                    let from = if let Some(base) = Path::new(current.as_str()).parent() {
-                        let path = path.to_str().unwrap().to_string();
-                        if path.starts_with("../") {
-                            Path::new(".").join(base.parent().unwrap().join(path.strip_prefix("../").unwrap()))
-                        } else if path.starts_with("./") {
-                            base.join(path.strip_prefix("./").unwrap())
-                        } else {
-                            base.join(path.as_str())
-                        }
-                    } else {
-                        path
-                    };
-
-                    open_doc_url(SharedString::from(from.to_str().unwrap().to_string()), window, cx)
-                }
-            });
-
-        let block = contents.children.get(ix).unwrap();
-        let rendered_block = render_markdown_block(block, &mut render_cx, window, cx);
-        let selected_block = self.selected_block;
-        let scaled_rems = render_cx.scaled_rems(1.0);
-
-        let should_apply_padding = Self::should_apply_padding_between(block, contents.children.get(ix + 1));
-
-        div()
-            .id(ix)
-            .when(should_apply_padding, |this| this.pb(render_cx.scaled_rems(0.75)))
-            .group("markdown-block")
-            .map(move |container| {
-                let indicator = div()
-                    .h_full()
-                    .w(px(4.0))
-                    .when(ix == selected_block, |this| this.bg(cx.theme().colors().border))
-                    .group_hover("markdown-block", |s| {
-                        if ix == selected_block {
-                            s
-                        } else {
-                            s.bg(cx.theme().colors().border_variant)
-                        }
-                    })
-                    .rounded_xs();
-
-                container.child(
-                    div()
-                        .relative()
-                        .child(div().pl(scaled_rems).child(rendered_block))
-                        .child(indicator.absolute().left_0().top_0()),
-                )
-            })
-            .into_any()
-    }
-
     pub fn register(workspace: &mut Workspace, _window: Option<&mut Window>, _cx: &mut Context<Workspace>) {
         workspace
             .register_action(move |workspace, _: &OpenDocs, window, cx| {
@@ -242,28 +207,38 @@ impl DocumentationView {
 
     fn new(
         path: &str,
-        workspace: WeakEntity<Workspace>,
+        _workspace: WeakEntity<Workspace>,
         window: &mut Window,
         language_registry: Arc<LanguageRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let list_state = ListState::new(0, gpui::ListAlignment::Top, px(1000.));
         let focus_handle = cx.focus_handle();
         cx.on_focus_in(&focus_handle, window, Self::focus_in).detach();
 
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                SharedString::default(),
+                Some(language_registry.clone()),
+                None,
+                MarkdownOptions {
+                    parse_html: true,
+                    render_mermaid_diagrams: true,
+                    parse_heading_slugs: true,
+                    render_metadata_blocks: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+
         let mut this = Self {
-            workspace,
-            selected_block: 0,
             focus_handle,
-            language_registry,
+            markdown,
+            scroll_handle: ScrollHandle::new(),
             current: SharedString::from(""),
             back: Vec::new(),
             forward: Vec::new(),
-            mermaid_state: Default::default(),
-            parsing_markdown_task: None,
             image_cache: RetainAllImageCache::new(cx),
-            contents: None,
-            list_state,
         };
         this.set_path(path, window, cx);
         this
@@ -275,115 +250,81 @@ impl DocumentationView {
         }
 
         self.current = SharedString::from(path.to_string());
-
-        self.parse_markdown_from_text(false, window, cx);
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.reload_markdown(window, cx);
     }
 
-    fn parse_markdown_from_text(&mut self, wait_for_debounce: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = get_docs(&self.current) {
-            self.parsing_markdown_task =
-                Some(self.parse_markdown_in_background(wait_for_debounce, text.into(), window, cx));
-        }
+    fn reload_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = get_docs(&self.current) else {
+            return;
+        };
+        let text: SharedString = if text.contains("{#") {
+            preprocess_text(&text, window.available_actions(cx)).into()
+        } else {
+            text.into_owned().into()
+        };
+        self.markdown.update(cx, |markdown, cx| {
+            markdown.reset(text, cx);
+        });
+        cx.notify();
     }
 
-    fn parse_markdown_in_background(
-        &mut self,
-        wait_for_debounce: bool,
-        text: SharedString,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let language_registry = self.language_registry.clone();
-        let actions = window.available_actions(cx);
-
-        cx.spawn_in(window, async move |view, cx| {
-            if wait_for_debounce {
-                // Wait for the user to stop typing
-                cx.background_executor().timer(REPARSE_DEBOUNCE).await;
-            }
-
-            let parsing_task = cx.background_spawn(async move {
-                let text: SharedString = if text.contains("{#") {
-                    preprocess_text(&text, actions).into()
-                } else {
-                    text
-                };
-                parse_markdown(&text, Some(PathBuf::new()), Some(language_registry)).await
-            });
-            let contents = parsing_task.await;
-            view.update(cx, move |view, cx| {
-                let markdown_blocks_count = contents.children.len();
-                view.contents = Some(contents);
-                view.list_state.reset(markdown_blocks_count);
-                view.list_state.scroll_to_reveal_item(0);
-                cx.notify();
-            })
-        })
+    fn line_scroll_amount(&self, cx: &App) -> Pixels {
+        let settings = ThemeSettings::get_global(cx);
+        settings.buffer_font_size(cx) * settings.buffer_line_height.value()
     }
 
-    fn should_apply_padding_between(
-        current_block: &ParsedMarkdownElement,
-        next_block: Option<&ParsedMarkdownElement>,
-    ) -> bool {
-        !(current_block.is_list_item() && next_block.map(|b| b.is_list_item()).unwrap_or(false))
+    fn scroll_by_amount(&self, distance: Pixels) {
+        let offset = self.scroll_handle.offset();
+        self.scroll_handle.set_offset(point(offset.x, offset.y - distance));
     }
 
     fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
-        let viewport_height = self.list_state.viewport_bounds().size.height;
+        let viewport_height = self.scroll_handle.bounds().size.height;
         if viewport_height.is_zero() {
             return;
         }
-
-        self.list_state.scroll_by(-viewport_height);
+        self.scroll_by_amount(-viewport_height);
         cx.notify();
     }
 
     fn scroll_page_down(&mut self, _: &ScrollPageDown, _window: &mut Window, cx: &mut Context<Self>) {
-        let viewport_height = self.list_state.viewport_bounds().size.height;
+        let viewport_height = self.scroll_handle.bounds().size.height;
         if viewport_height.is_zero() {
             return;
         }
-
-        self.list_state.scroll_by(viewport_height);
+        self.scroll_by_amount(viewport_height);
         cx.notify();
     }
 
-    fn scroll_up(&mut self, _: &ScrollUp, window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
-            let item_height = bounds.size.height;
-            // Scroll no more than the rough equivalent of a large headline
-            let max_height = window.rem_size() * 2;
-            let scroll_height = min(item_height, max_height);
-            self.list_state.scroll_by(-scroll_height);
+    fn scroll_up(&mut self, _: &ScrollUp, _window: &mut Window, cx: &mut Context<Self>) {
+        let amount = self.line_scroll_amount(cx);
+        if !amount.is_zero() {
+            self.scroll_by_amount(-amount);
         }
         cx.notify();
     }
 
-    fn scroll_down(&mut self, _: &ScrollDown, window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
-            let item_height = bounds.size.height;
-            // Scroll no more than the rough equivalent of a large headline
-            let max_height = window.rem_size() * 2;
-            let scroll_height = min(item_height, max_height);
-            self.list_state.scroll_by(scroll_height);
+    fn scroll_down(&mut self, _: &ScrollDown, _window: &mut Window, cx: &mut Context<Self>) {
+        let amount = self.line_scroll_amount(cx);
+        if !amount.is_zero() {
+            self.scroll_by_amount(amount);
         }
         cx.notify();
     }
 
     fn scroll_up_by_item(&mut self, _: &ScrollUpByItem, _window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
-            self.list_state.scroll_by(-bounds.size.height);
+        let amount = self.line_scroll_amount(cx) * 3.0;
+        if !amount.is_zero() {
+            self.scroll_by_amount(-amount);
         }
         cx.notify();
     }
 
     fn scroll_down_by_item(&mut self, _: &ScrollDownByItem, _window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_top = self.list_state.logical_scroll_top();
-        if let Some(bounds) = self.list_state.bounds_for_item(scroll_top.item_ix) {
-            self.list_state.scroll_by(bounds.size.height);
+        let amount = self.line_scroll_amount(cx) * 3.0;
+        if !amount.is_zero() {
+            self.scroll_by_amount(amount);
         }
         cx.notify();
     }

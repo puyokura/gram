@@ -5,7 +5,7 @@ use editor::{Editor, EditorMode, MultiBuffer};
 use futures::future::Shared;
 use gpui::{App, Entity, Hsla, RetainAllImageCache, Task, TextStyleRefinement, image_cache, prelude::*};
 use language::{Buffer, Language, LanguageRegistry};
-use markdown_preview::{markdown_parser::parse_markdown, markdown_renderer::render_markdown_block};
+use markdown::{Markdown, MarkdownElement, MarkdownOptions, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
 use settings::Settings as _;
 use theme::ThemeSettings;
@@ -113,31 +113,28 @@ impl Cell {
                 let source = source.join("");
 
                 let entity = cx.new(|cx| {
-                    let markdown_parsing_task = {
-                        let languages = languages.clone();
-                        let source = source.clone();
-
-                        cx.spawn_in(window, async move |this, cx| {
-                            let parsed_markdown = cx
-                                .background_spawn(async move { parse_markdown(&source, None, Some(languages)).await })
-                                .await;
-
-                            this.update(cx, |cell: &mut MarkdownCell, _| {
-                                cell.parsed_markdown = Some(parsed_markdown);
-                            })
-                            .log_err();
-                        })
-                    };
+                    let markdown = cx.new(|cx| {
+                        Markdown::new_with_options(
+                            source.clone().into(),
+                            Some(languages.clone()),
+                            None,
+                            MarkdownOptions {
+                                parse_html: true,
+                                render_mermaid_diagrams: true,
+                                parse_heading_slugs: true,
+                                render_metadata_blocks: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    });
 
                     MarkdownCell {
-                        mermaid_state: Default::default(),
-                        markdown_parsing_task,
+                        markdown,
                         image_cache: RetainAllImageCache::new(cx),
-                        languages: languages.clone(),
                         id: id.clone(),
                         metadata: metadata.clone(),
                         source: source.clone(),
-                        parsed_markdown: None,
                         selected: false,
                         cell_position: None,
                     }
@@ -315,12 +312,9 @@ pub struct MarkdownCell {
     metadata: CellMetadata,
     image_cache: Entity<RetainAllImageCache>,
     source: String,
-    parsed_markdown: Option<markdown_preview::markdown_elements::ParsedMarkdown>,
-    mermaid_state: markdown_preview::markdown_renderer::MermaidState,
-    markdown_parsing_task: Task<()>,
+    markdown: Entity<Markdown>,
     selected: bool,
     cell_position: Option<CellPosition>,
-    languages: Arc<LanguageRegistry>,
 }
 
 impl RenderableCell for MarkdownCell {
@@ -367,13 +361,6 @@ impl RenderableCell for MarkdownCell {
 
 impl Render for MarkdownCell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(parsed) = self.parsed_markdown.as_ref() else {
-            return div();
-        };
-
-        let mut markdown_render_context =
-            markdown_preview::markdown_renderer::RenderContext::new(None, &self.mermaid_state, window, cx);
-
         v_flex()
             .size_full()
             // TODO: Move base cell render into trait impl so we don't have to repeat this
@@ -395,14 +382,10 @@ impl Render for MarkdownCell {
                             .p_3()
                             .font_ui(cx)
                             .text_size(TextSize::Default.rems(cx))
-                            .children(parsed.children.iter().map(|child| {
-                                div().relative().child(div().relative().child(render_markdown_block(
-                                    child,
-                                    &mut markdown_render_context,
-                                    window,
-                                    cx,
-                                )))
-                            })),
+                            .child(MarkdownElement::new(
+                                self.markdown.clone(),
+                                MarkdownStyle::hover(window, cx),
+                            )),
                     ),
             )
             // TODO: Move base cell render into trait impl so we don't have to repeat this
