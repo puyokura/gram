@@ -124,7 +124,7 @@ taffy.workspace = true
 thiserror.workspace = true
 unicode-segmentation.workspace = true
 url.workspace = true
-usvg = { workspace = true, default-features = false, features = ["text"] }
+usvg = { workspace = true, default-features = false, features = ["text", "system-fonts"] }
 util.workspace = true
 util_macros.workspace = true
 uuid.workspace = true

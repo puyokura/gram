@@ -1,13 +1,16 @@
 use collections::HashMap;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Entity, ImageSource, RenderImage, SMOOTH_SVG_SCALE_FACTOR,
-    ScrollDelta, ScrollHandle, ScrollWheelEvent, Size, Stateful, Task, Window, img, pulsating_between, size,
+    Animation, AnimationExt, AnyElement, App, Context, Entity, ImageSource, ParsedSvg, RenderImage,
+    SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollHandle, ScrollWheelEvent, Size, Stateful, Task, Window, img,
+    pulsating_between, size,
 };
+use settings::Settings as _;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use theme::ThemeSettings;
 use ui::{CopyButton, ScrollAxes, Scrollbars, TintColor, Tooltip, WithScrollbar, prelude::*};
 
 use crate::parser::{CodeBlockKind, MarkdownEvent, MarkdownTag};
@@ -42,7 +45,7 @@ pub(crate) struct MermaidState {
 
 struct CachedMermaidDiagram {
     render_image: Arc<OnceLock<anyhow::Result<Arc<RenderImage>>>>,
-    svg: Arc<OnceLock<String>>,
+    parsed_svg: Arc<OnceLock<Arc<ParsedSvg>>>,
     /// The previous raster shown while `render_image` is pending, along with
     /// the scale it was rasterized at, so it can be displayed at the same
     /// logical size as the raster that will replace it.
@@ -140,25 +143,26 @@ impl MermaidState {
     }
 
     /// Re-rasterizes a single cached diagram at exactly the scale it is
-    /// displayed at (`zoom` times its natural size). No-ops if the entry is
-    /// already rasterized at the target scale, or if it's still mid-render or
-    /// failed to render.
+    /// displayed at (`zoom` times its natural size), reusing the cached
+    /// parsed SVG so that neither mermaid layout nor SVG parsing is re-run.
+    /// No-ops if the entry is already rasterized at the target scale, or if
+    /// it's still mid-render or failed to render.
     pub(crate) fn rerasterize_diagram(
         &mut self,
         contents: &ParsedMarkdownMermaidDiagramContents,
         zoom: f32,
         cx: &mut Context<Markdown>,
     ) {
-        let Some(cached) = self.cache.get(contents) else {
+        let Some(cached) = self.cache.get_mut(contents) else {
+            return;
+        };
+        let Some(parsed_svg) = cached.parsed_svg.get().cloned() else {
             return;
         };
         let target_scale = zoom;
         if (cached.rasterized_scale - target_scale).abs() < 0.001 {
             return;
         }
-        let Some(svg) = cached.svg.get().cloned() else {
-            return;
-        };
         // The old render image lives on as the new entry's fallback, so it
         // must not be dropped here; the old fallback is no longer painted.
         // If the old raster is still pending, keep showing the previous
@@ -173,16 +177,13 @@ impl MermaidState {
             None => cached.fallback_image.clone(),
         };
         let scale_factor = contents.scale as f32 / 100.0 * target_scale;
-        self.cache.insert(
-            contents.clone(),
-            Arc::new(CachedMermaidDiagram::new_from_svg(
-                svg,
-                scale_factor,
-                target_scale,
-                new_fallback,
-                cx,
-            )),
-        );
+        *cached = Arc::new(CachedMermaidDiagram::new_from_parsed(
+            parsed_svg,
+            scale_factor,
+            target_scale,
+            new_fallback,
+            cx,
+        ));
     }
 }
 
@@ -194,25 +195,37 @@ impl CachedMermaidDiagram {
         cx: &mut Context<Markdown>,
     ) -> Self {
         let render_image = Arc::new(OnceLock::<anyhow::Result<Arc<RenderImage>>>::new());
-        let svg = Arc::new(OnceLock::<String>::new());
+        let parsed_svg = Arc::new(OnceLock::<Arc<ParsedSvg>>::new());
         let svg_renderer = cx.svg_renderer();
+        let mermaid_theme = build_mermaid_theme(cx);
 
         let task = cx.spawn({
             let render_image = render_image.clone();
-            let svg = svg.clone();
+            let parsed_svg = parsed_svg.clone();
             let fallback_image = fallback_image.clone();
             async move |this, cx| {
-                let svg_cell = svg.clone();
                 let value = cx
                     .background_spawn(async move {
-                        let svg_string = mermaid_rs_renderer::render(&contents.contents)?;
-                        svg_cell.set(svg_string.clone()).ok();
+                        let svg_string =
+                            mermaid_render::render_to_svg(&contents.contents, &mermaid_theme, &svg_renderer)?;
+                        let tree = svg_renderer
+                            .parse_svg(svg_string.as_bytes())
+                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        let tree = Arc::new(tree);
                         let scale = contents.scale as f32 / 100.0 * zoom;
-                        svg_renderer
-                            .render_single_frame(svg_string.as_bytes(), scale, true)
-                            .map_err(|error| anyhow::anyhow!("{error}"))
+                        let image = svg_renderer
+                            .render_parsed(&tree, scale)
+                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        anyhow::Ok((tree, image))
                     })
                     .await;
+                let value = match value {
+                    Ok((tree, image)) => {
+                        parsed_svg.set(tree).ok();
+                        Ok(image)
+                    }
+                    Err(error) => Err(error),
+                };
                 render_image.set(value).ok();
                 Self::on_render_complete(this, fallback_image, cx);
             }
@@ -220,23 +233,23 @@ impl CachedMermaidDiagram {
 
         Self {
             render_image,
-            svg,
+            parsed_svg,
             fallback_image,
             rasterized_scale: zoom,
             _task: task,
         }
     }
 
-    fn new_from_svg(
-        svg_string: String,
+    fn new_from_parsed(
+        parsed_svg: Arc<ParsedSvg>,
         scale_factor: f32,
         rasterized_scale: f32,
         fallback_image: Option<(Arc<RenderImage>, f32)>,
         cx: &mut Context<Markdown>,
     ) -> Self {
         let render_image = Arc::new(OnceLock::<anyhow::Result<Arc<RenderImage>>>::new());
-        let svg = Arc::new(OnceLock::<String>::new());
-        svg.set(svg_string.clone()).ok();
+        let parsed_svg_cell = Arc::new(OnceLock::new());
+        parsed_svg_cell.set(parsed_svg.clone()).ok();
         let svg_renderer = cx.svg_renderer();
 
         let task = cx.spawn({
@@ -246,7 +259,7 @@ impl CachedMermaidDiagram {
                 let value = cx
                     .background_spawn(async move {
                         svg_renderer
-                            .render_single_frame(svg_string.as_bytes(), scale_factor, true)
+                            .render_parsed(&parsed_svg, scale_factor)
                             .map_err(|error| anyhow::anyhow!("{error}"))
                     })
                     .await;
@@ -257,7 +270,7 @@ impl CachedMermaidDiagram {
 
         Self {
             render_image,
-            svg,
+            parsed_svg: parsed_svg_cell,
             fallback_image,
             rasterized_scale,
             _task: task,
@@ -293,23 +306,46 @@ impl CachedMermaidDiagram {
     fn new_for_test(
         render_image: Option<Arc<RenderImage>>,
         fallback_image: Option<Arc<RenderImage>>,
-        svg: Option<String>,
+        parsed_svg: Option<Arc<ParsedSvg>>,
     ) -> Self {
         let result = Arc::new(OnceLock::new());
         if let Some(render_image) = render_image {
             let _ = result.set(Ok(render_image));
         }
-        let svg_cell = Arc::new(OnceLock::new());
-        if let Some(svg) = svg {
-            let _ = svg_cell.set(svg);
+        let parsed_svg_cell = Arc::new(OnceLock::new());
+        if let Some(parsed_svg) = parsed_svg {
+            let _ = parsed_svg_cell.set(parsed_svg);
         }
         Self {
             render_image: result,
-            svg: svg_cell,
+            parsed_svg: parsed_svg_cell,
             fallback_image: fallback_image.map(|image| (image, 1.0)),
             rasterized_scale: 1.0,
             _task: Task::ready(()),
         }
+    }
+}
+
+fn build_mermaid_theme(cx: &Context<Markdown>) -> mermaid_render::MermaidTheme {
+    let colors = cx.theme().colors();
+    let theme_settings = ThemeSettings::get_global(cx);
+    let is_dark = !cx.theme().appearance.is_light();
+
+    let players = cx.theme().players();
+    let mut accents = players.0.iter().map(|player| player.cursor).cycle();
+
+    mermaid_render::MermaidTheme {
+        dark_mode: is_dark,
+        font_family: gpui::font_name_with_fallbacks(theme_settings.mermaid_font_family().as_ref(), "system-ui")
+            .to_string(),
+        background: colors.editor_background,
+        surface: colors.surface_background,
+        container: colors.panel_background,
+        border: colors.border,
+        text: colors.text,
+        error: cx.theme().status().error,
+        warning: cx.theme().status().warning,
+        accents: std::array::from_fn(|_| accents.next().unwrap_or(colors.text_accent)),
     }
 }
 
@@ -1099,11 +1135,12 @@ mod tests {
 
         let markdown = cx.new(|cx| Markdown::new("".into(), None, None, cx));
 
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#.to_string();
-        let original_image = markdown.update(cx, |_, cx| {
-            cx.svg_renderer()
-                .render_single_frame(svg.as_bytes(), 1.0, true)
-                .unwrap()
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
+        let (parsed_svg, original_image) = markdown.update(cx, |_, cx| {
+            let renderer = cx.svg_renderer();
+            let parsed = Arc::new(renderer.parse_svg(svg).unwrap());
+            let image = renderer.render_parsed(&parsed, 1.0).unwrap();
+            (parsed, image)
         });
 
         let contents = mermaid_contents("graph A");
@@ -1113,7 +1150,7 @@ mod tests {
             Arc::new(CachedMermaidDiagram::new_for_test(
                 Some(original_image.clone()),
                 None,
-                Some(svg.clone()),
+                Some(parsed_svg),
             )),
         );
 
@@ -1158,11 +1195,12 @@ mod tests {
 
         let markdown = cx.new(|cx| Markdown::new("".into(), None, None, cx));
 
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#.to_string();
-        let original_image = markdown.update(cx, |_, cx| {
-            cx.svg_renderer()
-                .render_single_frame(svg.as_bytes(), 1.0, true)
-                .unwrap()
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
+        let (parsed_svg, original_image) = markdown.update(cx, |_, cx| {
+            let renderer = cx.svg_renderer();
+            let parsed = Arc::new(renderer.parse_svg(svg).unwrap());
+            let image = renderer.render_parsed(&parsed, 1.0).unwrap();
+            (parsed, image)
         });
 
         let contents = mermaid_contents("graph A");
@@ -1181,7 +1219,7 @@ mod tests {
                 Arc::new(CachedMermaidDiagram::new_for_test(
                     Some(original_image.clone()),
                     None,
-                    Some(svg.clone()),
+                    Some(parsed_svg),
                 )),
             );
         });
@@ -1285,11 +1323,12 @@ mod tests {
         let markdown = cx.new(|cx| Markdown::new("".into(), None, None, cx));
 
         // A raster whose natural (zoom 1.0) width is 200px.
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"></svg>"#.to_string();
-        let image = markdown.update(cx, |_, cx| {
-            cx.svg_renderer()
-                .render_single_frame(svg.as_bytes(), 1.0, true)
-                .unwrap()
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"></svg>"#;
+        let (parsed_svg, image) = markdown.update(cx, |_, cx| {
+            let renderer = cx.svg_renderer();
+            let parsed = Arc::new(renderer.parse_svg(svg).unwrap());
+            let image = renderer.render_parsed(&parsed, 1.0).unwrap();
+            (parsed, image)
         });
 
         let contents = mermaid_contents("graph A");
@@ -1305,7 +1344,7 @@ mod tests {
             );
             markdown.mermaid_state.cache.insert(
                 contents.clone(),
-                Arc::new(CachedMermaidDiagram::new_for_test(Some(image), None, Some(svg.clone()))),
+                Arc::new(CachedMermaidDiagram::new_for_test(Some(image), None, Some(parsed_svg))),
             );
             markdown
                 .mermaid_views

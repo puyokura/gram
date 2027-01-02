@@ -887,7 +887,9 @@ impl FontMetrics {
 }
 
 #[allow(unused)]
-pub(crate) fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'a str {
+/// Resolves GPUI's built-in font aliases (such as `.SystemUIFont`, `.GramSans`, `.GramMono`)
+/// to concrete font family names.
+pub fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'a str {
     match name {
         ".SystemUIFont" => system,
         ".GramSans" => "Fira Sans",
